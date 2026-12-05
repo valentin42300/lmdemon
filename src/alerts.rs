@@ -267,7 +267,12 @@ mod tests {
             unit: unit.to_owned(),
             load: "loaded".to_owned(),
             active: active.to_owned(),
-            sub: if active == "failed" { "failed" } else { "running" }.to_owned(),
+            sub: if active == "failed" {
+                "failed"
+            } else {
+                "running"
+            }
+            .to_owned(),
             description: format!("Description de {unit}"),
         }
     }
@@ -277,11 +282,7 @@ mod tests {
         let mut manager = manager();
         let start = Instant::now();
 
-        assert!(
-            manager
-                .observe(95.0, 10.0, None, None, start)
-                .is_empty()
-        );
+        assert!(manager.observe(95.0, 10.0, None, None, start).is_empty());
         assert!(
             manager
                 .observe(95.0, 10.0, None, None, start + Duration::from_secs(2))
@@ -355,15 +356,27 @@ mod tests {
         let mut manager = manager();
         let start = Instant::now();
 
-        let _ = manager.observe(95.0, 95.0, Some(90.0), Some(BatteryReading {
-            charge_percent: 10.0,
-            charging: false,
-        }), start);
+        let _ = manager.observe(
+            95.0,
+            95.0,
+            Some(90.0),
+            Some(BatteryReading {
+                charge_percent: 10.0,
+                charging: false,
+            }),
+            start,
+        );
 
-        let fired = manager.observe(95.0, 95.0, Some(90.0), Some(BatteryReading {
-            charge_percent: 10.0,
-            charging: false,
-        }), start + Duration::from_secs(3));
+        let fired = manager.observe(
+            95.0,
+            95.0,
+            Some(90.0),
+            Some(BatteryReading {
+                charge_percent: 10.0,
+                charging: false,
+            }),
+            start + Duration::from_secs(3),
+        );
 
         let kinds: Vec<&AlertKind> = fired.iter().map(|alert| &alert.kind).collect();
         assert_eq!(kinds.len(), 4);
@@ -408,7 +421,11 @@ mod tests {
         let start = Instant::now();
 
         // First observation is the baseline: nothing fires.
-        assert!(manager.observe_services(&[service("old.service", "failed")], start).is_empty());
+        assert!(
+            manager
+                .observe_services(&[service("old.service", "failed")], start)
+                .is_empty()
+        );
 
         let units = [
             service("old.service", "failed"),
@@ -465,7 +482,13 @@ mod tests {
         });
 
         let _ = manager.observe(100.0, 100.0, Some(150.0), None, start);
-        let fired = manager.observe(100.0, 100.0, Some(150.0), None, start + Duration::from_secs(5));
+        let fired = manager.observe(
+            100.0,
+            100.0,
+            Some(150.0),
+            None,
+            start + Duration::from_secs(5),
+        );
 
         assert!(fired.is_empty());
         assert!(manager.active().is_empty());

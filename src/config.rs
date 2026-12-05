@@ -14,6 +14,7 @@ const DEFAULT_REFRESH_MS: u64 = 1_000;
 
 /// Thresholds and toggles for the real-time alert engine.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AlertThresholds {
     pub enabled: bool,
     pub desktop_notifications: bool,
