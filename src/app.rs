@@ -433,9 +433,11 @@ impl App {
         self.push_log(LogLevel::Info, format!("Thème : {}", theme.name()));
     }
 
+    /*
     pub const fn alert_thresholds(&self) -> AlertThresholds {
         self.alert_thresholds
     }
+    */
 
     /// Alerts currently above their threshold, shown in the header banner.
     pub fn active_alerts(&self) -> &[Alert] {
@@ -443,17 +445,18 @@ impl App {
     }
 
     /// Applies thresholds loaded from `config.toml`.
-    pub fn set_alert_thresholds(&mut self, thresholds: AlertThresholds) {
-        self.alert_thresholds = thresholds;
-        self.alerts.set_thresholds(thresholds);
-        if thresholds.enabled {
-            // Ask for an early service check so new failures are not missed.
-            self.last_alert_service_check = Instant::now()
-                .checked_sub(ALERT_SERVICE_CHECK_INTERVAL)
-                .unwrap_or_else(Instant::now);
+    /*
+        pub fn set_alert_thresholds(&mut self, thresholds: AlertThresholds) {
+            self.alert_thresholds = thresholds;
+            self.alerts.set_thresholds(thresholds);
+            if thresholds.enabled {
+                // Ask for an early service check so new failures are not missed.
+                self.last_alert_service_check = Instant::now()
+                    .checked_sub(ALERT_SERVICE_CHECK_INTERVAL)
+                    .unwrap_or_else(Instant::now);
+            }
         }
-    }
-
+    */
     /// Desktop notifications queued by the alert engine, sent by `main`.
     pub fn take_alert_notifications(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_notifications)
@@ -500,8 +503,7 @@ impl App {
     }
 
     fn toggle_desktop_notifications(&mut self) {
-        self.alert_thresholds.desktop_notifications =
-            !self.alert_thresholds.desktop_notifications;
+        self.alert_thresholds.desktop_notifications = !self.alert_thresholds.desktop_notifications;
         self.config_dirty = true;
 
         let label = if self.alert_thresholds.desktop_notifications {

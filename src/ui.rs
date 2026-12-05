@@ -13,7 +13,6 @@ use crate::app::{
     App, LogEntry, LogLevel, MAX_REFRESH_MS, MIN_REFRESH_MS, PortsFocus, ProcessFocus, ProcessSort,
     Section, ServicesFocus,
 };
-use crate::config::AlertThresholds;
 use crate::ports::{AddressScope, SocketInfo};
 use crate::services::ServiceUnit;
 use crate::system::{
