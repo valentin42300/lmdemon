@@ -1,0 +1,1920 @@
+use std::{
+    collections::VecDeque,
+    path::Path,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crossterm::event::KeyCode;
+
+use crate::{
+    alerts::{Alert, AlertManager, BatteryReading},
+    config::{AlertThresholds, AppConfig, ConfigStatus},
+    ports::{SocketInfo, SocketSummary},
+    services::{ServiceSummary, ServiceUnit},
+    system::{BatteryState, ProcessSnapshot, SystemSnapshot},
+    theme::{Theme, ThemeKind},
+};
+
+pub const MIN_REFRESH_MS: u64 = 250;
+pub const MAX_REFRESH_MS: u64 = 5_000;
+pub const REFRESH_STEP_MS: u64 = 250;
+pub const LOG_SCROLL_PAGE: usize = 10;
+pub const HISTORY_LEN: usize = 60;
+const MAX_LOG_ENTRIES: usize = 200;
+/// How often the alert engine looks for newly failed systemd services.
+const ALERT_SERVICE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The dashboard sections shown in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Overview,
+    Performance,
+    Logs,
+    Processes,
+    Services,
+    Ports,
+    Network,
+    Settings,
+}
+
+impl Section {
+    pub const ALL: [Self; 8] = [
+        Self::Overview,
+        Self::Performance,
+        Self::Logs,
+        Self::Processes,
+        Self::Services,
+        Self::Ports,
+        Self::Network,
+        Self::Settings,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Vue d'ensemble",
+            Self::Performance => "Performances",
+            Self::Logs => "Journaux",
+            Self::Processes => "Processus",
+            Self::Services => "Services",
+            Self::Ports => "Ports & Connexions",
+            Self::Network => "Réseau & Disques",
+            Self::Settings => "Paramètres",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "AVERT",
+            Self::Error => "ERREUR",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessSort {
+    Cpu,
+    Memory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessFocus {
+    Sidebar,
+    Table,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServicesFocus {
+    Sidebar,
+    Table,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortsFocus {
+    Sidebar,
+    Table,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KillTarget {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// Application state, independent from terminal rendering and system probing.
+#[derive(Debug)]
+pub struct App {
+    selected: usize,
+    quit_requested: bool,
+    refresh_interval_ms: u64,
+    last_refresh: Instant,
+    logs: Vec<LogEntry>,
+    log_scroll: usize,
+    refresh_count: u64,
+    system: SystemSnapshot,
+    cpu_history: VecDeque<f32>,
+    ram_history: VecDeque<f32>,
+    process_focus: ProcessFocus,
+    process_sort: ProcessSort,
+    process_filter: String,
+    search_active: bool,
+    process_selection: usize,
+    pending_kill: Option<KillTarget>,
+    kill_request: Option<KillTarget>,
+    theme_kind: ThemeKind,
+    config_dirty: bool,
+    services: Vec<ServiceUnit>,
+    services_error: Option<String>,
+    services_loaded: bool,
+    services_selection: usize,
+    services_only_failed: bool,
+    services_filter: String,
+    services_search_active: bool,
+    services_focus: ServicesFocus,
+    services_journal: Vec<String>,
+    services_journal_error: Option<String>,
+    services_journal_unit: Option<String>,
+    services_journal_pending: Option<String>,
+    services_refresh_requested: bool,
+    ports: Vec<SocketInfo>,
+    ports_error: Option<String>,
+    ports_loaded: bool,
+    ports_selection: usize,
+    ports_only_listening: bool,
+    ports_filter: String,
+    ports_search_active: bool,
+    ports_focus: PortsFocus,
+    ports_refresh_requested: bool,
+    alert_thresholds: AlertThresholds,
+    alerts: AlertManager,
+    pending_notifications: Vec<String>,
+    last_alert_service_check: Instant,
+}
+
+impl App {
+    #[cfg(test)]
+    pub fn new(refresh_ms: u64, section: Section, system: SystemSnapshot) -> Self {
+        Self::with_theme(refresh_ms, ThemeKind::Default, section, system)
+    }
+
+    pub fn with_theme(
+        refresh_ms: u64,
+        theme_kind: ThemeKind,
+        section: Section,
+        system: SystemSnapshot,
+    ) -> Self {
+        let selected = Section::ALL
+            .iter()
+            .position(|candidate| *candidate == section)
+            .unwrap_or(0);
+        let refresh_interval_ms = refresh_ms.clamp(MIN_REFRESH_MS, MAX_REFRESH_MS);
+
+        let mut app = Self {
+            selected,
+            quit_requested: false,
+            refresh_interval_ms,
+            last_refresh: Instant::now(),
+            logs: Vec::new(),
+            log_scroll: 0,
+            refresh_count: 0,
+            system,
+            cpu_history: VecDeque::with_capacity(HISTORY_LEN),
+            ram_history: VecDeque::with_capacity(HISTORY_LEN),
+            process_focus: ProcessFocus::Sidebar,
+            process_sort: ProcessSort::Cpu,
+            process_filter: String::new(),
+            search_active: false,
+            process_selection: 0,
+            pending_kill: None,
+            kill_request: None,
+            theme_kind,
+            config_dirty: false,
+            services: Vec::new(),
+            services_error: None,
+            services_loaded: false,
+            services_selection: 0,
+            services_only_failed: false,
+            services_filter: String::new(),
+            services_search_active: false,
+            services_focus: if section == Section::Services {
+                ServicesFocus::Table
+            } else {
+                ServicesFocus::Sidebar
+            },
+            services_journal: Vec::new(),
+            services_journal_error: None,
+            services_journal_unit: None,
+            services_journal_pending: None,
+            services_refresh_requested: section == Section::Services,
+            ports: Vec::new(),
+            ports_error: None,
+            ports_loaded: false,
+            ports_selection: 0,
+            ports_only_listening: false,
+            ports_filter: String::new(),
+            ports_search_active: false,
+            ports_focus: if section == Section::Ports {
+                PortsFocus::Table
+            } else {
+                PortsFocus::Sidebar
+            },
+            ports_refresh_requested: section == Section::Ports,
+            alert_thresholds: AlertThresholds::default(),
+            alerts: AlertManager::new(AlertThresholds::default()),
+            pending_notifications: Vec::new(),
+            last_alert_service_check: Instant::now()
+                .checked_sub(ALERT_SERVICE_CHECK_INTERVAL)
+                .unwrap_or_else(Instant::now),
+        };
+
+        let initial_cpu = app.system().global_cpu_usage;
+        push_history(&mut app.cpu_history, initial_cpu);
+        let initial_ram = (app.system().memory_ratio() * 100.0) as f32;
+        push_history(&mut app.ram_history, initial_ram);
+
+        app.push_log(LogLevel::Info, "Démarrage de l'application");
+        app.push_log(
+            LogLevel::Info,
+            format!("Intervalle de rafraîchissement : {refresh_interval_ms} ms"),
+        );
+        let initial_section = section.title();
+        app.push_log(
+            LogLevel::Info,
+            format!("Section initiale : {initial_section}"),
+        );
+        let process_count = app.system().processes.len();
+        app.push_log(
+            LogLevel::Info,
+            format!("{process_count} processus détectés"),
+        );
+
+        let interface_count = app.system().networks.len();
+        app.push_log(
+            LogLevel::Info,
+            format!("{interface_count} interface(s) réseau détectée(s)"),
+        );
+        let disk_count = app.system().disks.len();
+        app.push_log(
+            LogLevel::Info,
+            format!("{disk_count} partition(s) montée(s) détectée(s)"),
+        );
+
+        let sensor_count = app.system().thermal.len();
+        app.push_log(
+            LogLevel::Info,
+            format!("{sensor_count} sonde(s) thermique(s) détectée(s)"),
+        );
+        if app.system().battery.is_none() {
+            app.push_log(
+                LogLevel::Info,
+                "Aucune batterie détectée — alimentation secteur",
+            );
+        }
+
+        if section == Section::Services {
+            app.push_log(LogLevel::Info, "Chargement des services systemd…");
+        }
+        if section == Section::Ports {
+            app.push_log(LogLevel::Info, "Chargement des ports et connexions…");
+        }
+
+        if app.system().core_usages.is_empty() {
+            app.push_log(LogLevel::Error, "Aucun cœur CPU détecté");
+        }
+        if app.system().memory_total == 0 {
+            app.push_log(LogLevel::Warn, "Mémoire totale indisponible");
+        }
+
+        app
+    }
+
+    pub const fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub const fn section(&self) -> Section {
+        Section::ALL[self.selected]
+    }
+
+    pub const fn should_quit(&self) -> bool {
+        self.quit_requested
+    }
+
+    pub const fn refresh_ms(&self) -> u64 {
+        self.refresh_interval_ms
+    }
+
+    pub const fn refresh_count(&self) -> u64 {
+        self.refresh_count
+    }
+
+    pub const fn system(&self) -> &SystemSnapshot {
+        &self.system
+    }
+
+    pub const fn log_scroll(&self) -> usize {
+        self.log_scroll
+    }
+
+    pub fn cpu_history(&self) -> &VecDeque<f32> {
+        &self.cpu_history
+    }
+
+    pub fn ram_history(&self) -> &VecDeque<f32> {
+        &self.ram_history
+    }
+
+    pub const fn process_focus(&self) -> ProcessFocus {
+        self.process_focus
+    }
+
+    pub const fn process_sort(&self) -> ProcessSort {
+        self.process_sort
+    }
+
+    pub const fn process_selection(&self) -> usize {
+        self.process_selection
+    }
+
+    pub fn process_filter(&self) -> &str {
+        &self.process_filter
+    }
+
+    pub const fn search_active(&self) -> bool {
+        self.search_active
+    }
+
+    pub fn pending_kill(&self) -> Option<&KillTarget> {
+        self.pending_kill.as_ref()
+    }
+
+    pub const fn theme_kind(&self) -> ThemeKind {
+        self.theme_kind
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.theme_kind.theme()
+    }
+
+    /// Preferences to persist after a theme, interval or alert change.
+    pub fn config(&self) -> AppConfig {
+        AppConfig {
+            theme: self.theme_kind,
+            refresh_ms: self.refresh_interval_ms,
+            alerts: self.alert_thresholds,
+        }
+    }
+
+    /// Returns whether the on-disk configuration must be rewritten.
+    pub fn take_config_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.config_dirty)
+    }
+
+    pub fn log_config_status(&mut self, status: ConfigStatus) {
+        let message = status.message();
+
+        if status == ConfigStatus::Loaded {
+            let path = crate::config::path_label();
+            self.push_log(LogLevel::Info, format!("{message} : {path}"));
+        } else if status.is_warning() {
+            self.push_log(LogLevel::Warn, message);
+        } else {
+            self.push_log(LogLevel::Info, message);
+        }
+    }
+
+    pub fn record_config_saved(&mut self, path: &Path) {
+        self.push_log(
+            LogLevel::Info,
+            format!("Configuration enregistrée : {}", path.display()),
+        );
+    }
+
+    pub fn record_config_error(&mut self, error: &str) {
+        self.push_log(
+            LogLevel::Error,
+            format!("Sauvegarde de la configuration impossible : {error}"),
+        );
+    }
+
+    pub fn next_theme(&mut self) {
+        self.set_theme(self.theme_kind.next());
+    }
+
+    pub fn previous_theme(&mut self) {
+        self.set_theme(self.theme_kind.prev());
+    }
+
+    fn set_theme(&mut self, theme: ThemeKind) {
+        if theme == self.theme_kind {
+            return;
+        }
+
+        self.theme_kind = theme;
+        self.config_dirty = true;
+        self.push_log(LogLevel::Info, format!("Thème : {}", theme.name()));
+    }
+
+    pub const fn alert_thresholds(&self) -> AlertThresholds {
+        self.alert_thresholds
+    }
+
+    /// Alerts currently above their threshold, shown in the header banner.
+    pub fn active_alerts(&self) -> &[Alert] {
+        self.alerts.active()
+    }
+
+    /// Applies thresholds loaded from `config.toml`.
+    pub fn set_alert_thresholds(&mut self, thresholds: AlertThresholds) {
+        self.alert_thresholds = thresholds;
+        self.alerts.set_thresholds(thresholds);
+        if thresholds.enabled {
+            // Ask for an early service check so new failures are not missed.
+            self.last_alert_service_check = Instant::now()
+                .checked_sub(ALERT_SERVICE_CHECK_INTERVAL)
+                .unwrap_or_else(Instant::now);
+        }
+    }
+
+    /// Desktop notifications queued by the alert engine, sent by `main`.
+    pub fn take_alert_notifications(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_notifications)
+    }
+
+    /// Whether the periodic `systemctl` scan for failed services is due.
+    pub fn alert_services_check_due(&self) -> bool {
+        self.alert_thresholds.enabled
+            && self.last_alert_service_check.elapsed() >= ALERT_SERVICE_CHECK_INTERVAL
+    }
+
+    fn mark_alert_services_checked(&mut self) {
+        self.last_alert_service_check = Instant::now();
+    }
+
+    /// Feeds a service list to the alert engine without touching the Services tab.
+    pub fn observe_alert_services(&mut self, units: &[ServiceUnit]) {
+        self.mark_alert_services_checked();
+        if !self.alert_thresholds.enabled {
+            return;
+        }
+
+        let fired = self.alerts.observe_services(units, Instant::now());
+        self.handle_fired_alerts(fired);
+    }
+
+    pub fn skip_alert_services_check(&mut self) {
+        self.mark_alert_services_checked();
+    }
+
+    fn toggle_alerts_enabled(&mut self) {
+        self.alert_thresholds.enabled = !self.alert_thresholds.enabled;
+        self.alerts.set_thresholds(self.alert_thresholds);
+        self.config_dirty = true;
+
+        if self.alert_thresholds.enabled {
+            self.last_alert_service_check = Instant::now()
+                .checked_sub(ALERT_SERVICE_CHECK_INTERVAL)
+                .unwrap_or_else(Instant::now);
+            self.push_log(LogLevel::Info, "Alertes activées");
+        } else {
+            self.push_log(LogLevel::Info, "Alertes désactivées");
+        }
+    }
+
+    fn toggle_desktop_notifications(&mut self) {
+        self.alert_thresholds.desktop_notifications =
+            !self.alert_thresholds.desktop_notifications;
+        self.config_dirty = true;
+
+        let label = if self.alert_thresholds.desktop_notifications {
+            "Notifications bureau activées"
+        } else {
+            "Notifications bureau désactivées"
+        };
+        self.push_log(LogLevel::Info, label);
+    }
+
+    fn test_desktop_notification(&mut self) {
+        let message = "Notification de test — mon_app".to_owned();
+        self.pending_notifications.push(message);
+        self.push_log(LogLevel::Info, "[ALERTE] Notification de test envoyée");
+    }
+
+    fn handle_fired_alerts(&mut self, fired: Vec<Alert>) {
+        for alert in fired {
+            self.push_log(LogLevel::Error, format!("[ALERTE] {}", alert.message));
+            if self.alert_thresholds.desktop_notifications {
+                self.pending_notifications.push(alert.message);
+            }
+        }
+    }
+
+    fn evaluate_alerts(&mut self) {
+        if !self.alert_thresholds.enabled {
+            return;
+        }
+
+        let cpu = self.system.global_cpu_usage;
+        let ram = (self.system.memory_ratio() * 100.0) as f32;
+        let temperature = self.system.max_temperature();
+        let battery = self.system.battery.as_ref().map(|battery| BatteryReading {
+            charge_percent: battery.charge_percent,
+            charging: battery.state == BatteryState::Charging,
+        });
+
+        let fired = self
+            .alerts
+            .observe(cpu, ram, temperature, battery, Instant::now());
+        self.handle_fired_alerts(fired);
+    }
+
+    /// Log entries visible in a viewport of `height` lines, honouring the scroll offset.
+    pub fn visible_logs(&self, height: usize) -> &[LogEntry] {
+        let end = self.logs.len().saturating_sub(self.log_scroll);
+        let start = end.saturating_sub(height);
+        &self.logs[start..end]
+    }
+
+    /// Processes matching the current filter, sorted according to the active sort.
+    pub fn visible_processes(&self) -> Vec<&ProcessSnapshot> {
+        let filter = self.process_filter.to_lowercase();
+        let mut processes: Vec<&ProcessSnapshot> = self
+            .system
+            .processes
+            .iter()
+            .filter(|process| filter.is_empty() || process.name.to_lowercase().contains(&filter))
+            .collect();
+
+        match self.process_sort {
+            ProcessSort::Cpu => processes.sort_by(|left, right| {
+                right
+                    .cpu_usage
+                    .total_cmp(&left.cpu_usage)
+                    .then_with(|| left.pid.cmp(&right.pid))
+            }),
+            ProcessSort::Memory => processes.sort_by(|left, right| {
+                right
+                    .memory
+                    .cmp(&left.memory)
+                    .then_with(|| left.pid.cmp(&right.pid))
+            }),
+        }
+
+        processes
+    }
+
+    /// Services matching the active failed-only and text filters.
+    pub fn visible_services(&self) -> Vec<&ServiceUnit> {
+        crate::services::filter_services(
+            &self.services,
+            self.services_only_failed,
+            &self.services_filter,
+        )
+    }
+
+    pub const fn services_loaded(&self) -> bool {
+        self.services_loaded
+    }
+
+    pub fn services_error(&self) -> Option<&str> {
+        self.services_error.as_deref()
+    }
+
+    pub const fn services_selection(&self) -> usize {
+        self.services_selection
+    }
+
+    pub const fn services_only_failed(&self) -> bool {
+        self.services_only_failed
+    }
+
+    pub fn services_filter(&self) -> &str {
+        &self.services_filter
+    }
+
+    pub const fn services_search_active(&self) -> bool {
+        self.services_search_active
+    }
+
+    pub const fn services_focus(&self) -> ServicesFocus {
+        self.services_focus
+    }
+
+    pub fn services_journal(&self) -> &[String] {
+        &self.services_journal
+    }
+
+    pub fn services_journal_error(&self) -> Option<&str> {
+        self.services_journal_error.as_deref()
+    }
+
+    pub fn services_journal_unit(&self) -> Option<&str> {
+        self.services_journal_unit.as_deref()
+    }
+
+    pub fn services_summary(&self) -> ServiceSummary {
+        crate::services::summarize(&self.services)
+    }
+
+    /// Asks the event loop to run `systemctl` again on the next iteration.
+    pub fn request_services_refresh(&mut self) {
+        self.services_refresh_requested = true;
+    }
+
+    pub fn take_services_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.services_refresh_requested)
+    }
+
+    /// Unit whose `journalctl` output should be fetched next, if any.
+    pub fn take_services_journal_request(&mut self) -> Option<String> {
+        self.services_journal_pending.take()
+    }
+
+    /// Stores a fresh service list, keeping the previously selected unit when possible.
+    pub fn apply_services(&mut self, units: Vec<ServiceUnit>) {
+        self.observe_alert_services(&units);
+
+        let previous_unit = self.selected_service_unit();
+        self.services = units;
+        self.services_error = None;
+        self.services_loaded = true;
+
+        let selection = match previous_unit {
+            Some(unit) => self
+                .visible_services()
+                .iter()
+                .position(|service| service.unit == unit)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let count = self.visible_services().len();
+        self.services_selection = selection.min(count.saturating_sub(1));
+
+        let summary = self.services_summary();
+        let message = format!(
+            "{} service(s) systemd — {} actif(s), {} en échec",
+            summary.total, summary.active, summary.failed
+        );
+        let level = if summary.failed > 0 {
+            LogLevel::Warn
+        } else {
+            LogLevel::Info
+        };
+        self.push_log(level, message);
+
+        self.services_journal.clear();
+        self.services_journal_error = None;
+        self.services_journal_unit = None;
+        self.request_journal_for_selection();
+    }
+
+    pub fn record_services_error(&mut self, error: &str) {
+        self.services_loaded = true;
+        self.services_error = Some(error.to_owned());
+        self.push_log(
+            LogLevel::Warn,
+            format!("Services systemd indisponibles : {error}"),
+        );
+    }
+
+    pub fn apply_services_journal(&mut self, unit: &str, lines: Vec<String>) {
+        if self.selected_service_unit().as_deref() != Some(unit) {
+            return;
+        }
+
+        self.services_journal = lines;
+        self.services_journal_error = None;
+        self.services_journal_unit = Some(unit.to_owned());
+    }
+
+    pub fn record_services_journal_error(&mut self, unit: &str, error: &str) {
+        if self.selected_service_unit().as_deref() != Some(unit) {
+            return;
+        }
+
+        self.services_journal.clear();
+        self.services_journal_error = Some(error.to_owned());
+        self.services_journal_unit = Some(unit.to_owned());
+        self.push_log(
+            LogLevel::Warn,
+            format!("Aperçu journalctl indisponible pour {unit} : {error}"),
+        );
+    }
+
+    fn selected_service_unit(&self) -> Option<String> {
+        self.visible_services()
+            .get(self.services_selection)
+            .map(|service| service.unit.clone())
+    }
+
+    fn request_journal_for_selection(&mut self) {
+        match self.selected_service_unit() {
+            Some(unit) => {
+                if self.services_journal_unit.as_deref() != Some(unit.as_str()) {
+                    self.services_journal.clear();
+                    self.services_journal_error = None;
+                    self.services_journal_unit = Some(unit.clone());
+                }
+                self.services_journal_pending = Some(unit);
+            }
+            None => {
+                self.services_journal_pending = None;
+                self.services_journal.clear();
+                self.services_journal_error = None;
+                self.services_journal_unit = None;
+            }
+        }
+    }
+
+    fn select_service_next(&mut self) {
+        let count = self.visible_services().len();
+        if count == 0 {
+            return;
+        }
+
+        let next = (self.services_selection + 1) % count;
+        if next != self.services_selection {
+            self.services_selection = next;
+            self.request_journal_for_selection();
+        }
+    }
+
+    fn select_service_previous(&mut self) {
+        let count = self.visible_services().len();
+        if count == 0 {
+            return;
+        }
+
+        let previous = (self.services_selection + count - 1) % count;
+        if previous != self.services_selection {
+            self.services_selection = previous;
+            self.request_journal_for_selection();
+        }
+    }
+
+    fn toggle_services_failed_filter(&mut self) {
+        self.services_only_failed = !self.services_only_failed;
+        self.services_selection = 0;
+        self.request_journal_for_selection();
+
+        let label = if self.services_only_failed {
+            "échecs uniquement"
+        } else {
+            "tous les services"
+        };
+        self.push_log(LogLevel::Info, format!("Filtre services : {label}"));
+    }
+
+    fn toggle_services_focus(&mut self) {
+        self.services_focus = match self.services_focus {
+            ServicesFocus::Sidebar => ServicesFocus::Table,
+            ServicesFocus::Table => ServicesFocus::Sidebar,
+        };
+    }
+
+    /// Sockets matching the active listening-only and text filters.
+    pub fn visible_ports(&self) -> Vec<&SocketInfo> {
+        crate::ports::filter_sockets(&self.ports, self.ports_only_listening, &self.ports_filter)
+    }
+
+    pub const fn ports_loaded(&self) -> bool {
+        self.ports_loaded
+    }
+
+    pub fn ports_error(&self) -> Option<&str> {
+        self.ports_error.as_deref()
+    }
+
+    pub const fn ports_selection(&self) -> usize {
+        self.ports_selection
+    }
+
+    pub const fn ports_only_listening(&self) -> bool {
+        self.ports_only_listening
+    }
+
+    pub fn ports_filter(&self) -> &str {
+        &self.ports_filter
+    }
+
+    pub const fn ports_search_active(&self) -> bool {
+        self.ports_search_active
+    }
+
+    pub const fn ports_focus(&self) -> PortsFocus {
+        self.ports_focus
+    }
+
+    pub fn ports_summary(&self) -> SocketSummary {
+        crate::ports::summarize(&self.ports)
+    }
+
+    /// Asks the event loop to run `ss` again on the next iteration.
+    pub fn request_ports_refresh(&mut self) {
+        self.ports_refresh_requested = true;
+    }
+
+    pub fn take_ports_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.ports_refresh_requested)
+    }
+
+    /// Stores a fresh socket list and clamps the selection to the new view.
+    pub fn apply_ports(&mut self, sockets: Vec<SocketInfo>) {
+        self.ports = sockets;
+        self.ports_error = None;
+        self.ports_loaded = true;
+
+        let count = self.visible_ports().len();
+        self.ports_selection = self.ports_selection.min(count.saturating_sub(1));
+
+        let summary = self.ports_summary();
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "{} socket(s) — {} en écoute, {} établie(s)",
+                summary.total, summary.listening, summary.established
+            ),
+        );
+    }
+
+    pub fn record_ports_error(&mut self, error: &str) {
+        self.ports_loaded = true;
+        self.ports_error = Some(error.to_owned());
+        self.push_log(
+            LogLevel::Warn,
+            format!("Ports et connexions indisponibles : {error}"),
+        );
+    }
+
+    fn select_port_next(&mut self) {
+        let count = self.visible_ports().len();
+        if count == 0 {
+            return;
+        }
+
+        self.ports_selection = (self.ports_selection + 1) % count;
+    }
+
+    fn select_port_previous(&mut self) {
+        let count = self.visible_ports().len();
+        if count == 0 {
+            return;
+        }
+
+        self.ports_selection = (self.ports_selection + count - 1) % count;
+    }
+
+    fn toggle_ports_listening(&mut self) {
+        self.ports_only_listening = !self.ports_only_listening;
+        self.ports_selection = 0;
+
+        let label = if self.ports_only_listening {
+            "écoute uniquement"
+        } else {
+            "tous les sockets"
+        };
+        self.push_log(LogLevel::Info, format!("Filtre ports : {label}"));
+    }
+
+    fn toggle_ports_focus(&mut self) {
+        self.ports_focus = match self.ports_focus {
+            PortsFocus::Sidebar => PortsFocus::Table,
+            PortsFocus::Table => PortsFocus::Sidebar,
+        };
+    }
+
+    fn after_section_change(&mut self) {
+        self.services_search_active = false;
+        self.ports_search_active = false;
+
+        match self.section() {
+            Section::Services => {
+                self.services_focus = ServicesFocus::Table;
+                self.request_services_refresh();
+                if !self.services_loaded {
+                    self.push_log(LogLevel::Info, "Chargement des services systemd…");
+                }
+            }
+            Section::Ports => {
+                self.ports_focus = PortsFocus::Table;
+                self.request_ports_refresh();
+                if !self.ports_loaded {
+                    self.push_log(LogLevel::Info, "Chargement des ports et connexions…");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn time_until_refresh(&self) -> Duration {
+        self.refresh_duration()
+            .saturating_sub(self.last_refresh.elapsed())
+    }
+
+    pub fn should_refresh(&self) -> bool {
+        self.last_refresh.elapsed() >= self.refresh_duration()
+    }
+
+    /// Stores a new system snapshot and records the refresh in the internal log.
+    pub fn apply_snapshot(&mut self, system: SystemSnapshot) {
+        self.system = system;
+        self.last_refresh = Instant::now();
+        self.refresh_count = self.refresh_count.saturating_add(1);
+
+        push_history(&mut self.cpu_history, self.system.global_cpu_usage);
+        let ram_percentage = (self.system.memory_ratio() * 100.0) as f32;
+        push_history(&mut self.ram_history, ram_percentage);
+
+        let process_count = self.visible_processes().len();
+        self.process_selection = self.process_selection.min(process_count.saturating_sub(1));
+
+        self.evaluate_alerts();
+
+        let count = self.refresh_count;
+        self.push_log(
+            LogLevel::Debug,
+            format!("Métriques système mises à jour (#{count})"),
+        );
+    }
+
+    pub fn take_kill_request(&mut self) -> Option<KillTarget> {
+        self.kill_request.take()
+    }
+
+    pub fn record_kill_result(&mut self, target: &KillTarget, result: Result<(), String>) {
+        let pid = target.pid;
+        let name = target.name.as_str();
+
+        match result {
+            Ok(()) => self.push_log(
+                LogLevel::Info,
+                format!("Processus terminé : {name} (PID {pid})"),
+            ),
+            Err(error) => self.push_log(
+                LogLevel::Error,
+                format!("Échec de la terminaison de {name} (PID {pid}) : {error}"),
+            ),
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyCode) {
+        if self.pending_kill.is_some() {
+            self.handle_kill_confirmation(key);
+            return;
+        }
+
+        if self.services_search_active {
+            self.handle_services_search_key(key);
+            return;
+        }
+
+        if self.ports_search_active {
+            self.handle_ports_search_key(key);
+            return;
+        }
+
+        if self.search_active {
+            self.handle_search_key(key);
+            return;
+        }
+
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => self.navigate_up(),
+            KeyCode::Down | KeyCode::Char('j') => self.navigate_down(),
+            KeyCode::Tab if self.section() == Section::Processes => self.toggle_process_focus(),
+            KeyCode::Left if self.section() == Section::Processes => {
+                self.process_focus = ProcessFocus::Sidebar;
+            }
+            KeyCode::Right if self.section() == Section::Processes => {
+                self.process_focus = ProcessFocus::Table;
+            }
+            KeyCode::Tab if self.section() == Section::Services => self.toggle_services_focus(),
+            KeyCode::Left if self.section() == Section::Services => {
+                self.services_focus = ServicesFocus::Sidebar;
+            }
+            KeyCode::Right if self.section() == Section::Services => {
+                self.services_focus = ServicesFocus::Table;
+            }
+            KeyCode::Tab if self.section() == Section::Ports => self.toggle_ports_focus(),
+            KeyCode::Left if self.section() == Section::Ports => {
+                self.ports_focus = PortsFocus::Sidebar;
+            }
+            KeyCode::Right if self.section() == Section::Ports => {
+                self.ports_focus = PortsFocus::Table;
+            }
+            KeyCode::Left if self.section() == Section::Settings => self.previous_theme(),
+            KeyCode::Right if self.section() == Section::Settings => self.next_theme(),
+            KeyCode::Char('/') if self.section() == Section::Processes => {
+                self.process_focus = ProcessFocus::Table;
+                self.search_active = true;
+            }
+            KeyCode::Char('/') if self.section() == Section::Services => {
+                self.services_focus = ServicesFocus::Table;
+                self.services_search_active = true;
+            }
+            KeyCode::Char('f') if self.section() == Section::Services => {
+                self.toggle_services_failed_filter();
+            }
+            KeyCode::Char('/') if self.section() == Section::Ports => {
+                self.ports_focus = PortsFocus::Table;
+                self.ports_search_active = true;
+            }
+            KeyCode::Char('l') if self.section() == Section::Ports => {
+                self.toggle_ports_listening();
+            }
+            KeyCode::Char('r') if self.section() == Section::Ports => {
+                self.push_log(LogLevel::Info, "Rafraîchissement des ports demandé");
+                self.request_ports_refresh();
+            }
+            KeyCode::Char('r') if self.section() == Section::Services => {
+                self.push_log(LogLevel::Info, "Rafraîchissement des services demandé");
+                self.request_services_refresh();
+            }
+            KeyCode::Char('c') if self.section() == Section::Processes => {
+                self.set_process_sort(ProcessSort::Cpu);
+            }
+            KeyCode::Char('m') if self.section() == Section::Processes => {
+                self.set_process_sort(ProcessSort::Memory);
+            }
+            KeyCode::Char('x') | KeyCode::Delete
+                if self.section() == Section::Processes
+                    && self.process_focus == ProcessFocus::Table =>
+            {
+                self.begin_kill_confirmation();
+            }
+            KeyCode::PageUp | KeyCode::Char('u') if self.section() == Section::Logs => {
+                self.scroll_logs_up(LOG_SCROLL_PAGE);
+            }
+            KeyCode::PageDown | KeyCode::Char('d') if self.section() == Section::Logs => {
+                self.scroll_logs_down(LOG_SCROLL_PAGE);
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') if self.section() == Section::Settings => {
+                self.increase_refresh();
+            }
+            KeyCode::Char('-') if self.section() == Section::Settings => {
+                self.decrease_refresh();
+            }
+            KeyCode::Char('a') if self.section() == Section::Settings => {
+                self.toggle_alerts_enabled();
+            }
+            KeyCode::Char('n') if self.section() == Section::Settings => {
+                self.toggle_desktop_notifications();
+            }
+            KeyCode::Char('T') if self.section() == Section::Settings => {
+                self.test_desktop_notification();
+            }
+            KeyCode::Char('t') => self.next_theme(),
+            KeyCode::Char('q') | KeyCode::Esc => self.quit_requested = true,
+            _ => {}
+        }
+    }
+
+    fn refresh_duration(&self) -> Duration {
+        Duration::from_millis(self.refresh_interval_ms)
+    }
+
+    fn navigate_up(&mut self) {
+        if self.section() == Section::Processes && self.process_focus == ProcessFocus::Table {
+            self.select_process_previous();
+        } else if self.section() == Section::Services && self.services_focus == ServicesFocus::Table
+        {
+            self.select_service_previous();
+        } else if self.section() == Section::Ports && self.ports_focus == PortsFocus::Table {
+            self.select_port_previous();
+        } else {
+            self.select_previous();
+        }
+    }
+
+    fn navigate_down(&mut self) {
+        if self.section() == Section::Processes && self.process_focus == ProcessFocus::Table {
+            self.select_process_next();
+        } else if self.section() == Section::Services && self.services_focus == ServicesFocus::Table
+        {
+            self.select_service_next();
+        } else if self.section() == Section::Ports && self.ports_focus == PortsFocus::Table {
+            self.select_port_next();
+        } else {
+            self.select_next();
+        }
+    }
+
+    fn select_next(&mut self) {
+        self.selected = (self.selected + 1) % Section::ALL.len();
+        self.log_section_change();
+        self.after_section_change();
+    }
+
+    fn select_previous(&mut self) {
+        self.selected = (self.selected + Section::ALL.len() - 1) % Section::ALL.len();
+        self.log_section_change();
+        self.after_section_change();
+    }
+
+    fn log_section_change(&mut self) {
+        let title = self.section().title();
+        self.push_log(LogLevel::Info, format!("Section : {title}"));
+    }
+
+    fn toggle_process_focus(&mut self) {
+        self.process_focus = match self.process_focus {
+            ProcessFocus::Sidebar => ProcessFocus::Table,
+            ProcessFocus::Table => ProcessFocus::Sidebar,
+        };
+    }
+
+    fn select_process_next(&mut self) {
+        let count = self.visible_processes().len();
+        if count > 0 {
+            self.process_selection = (self.process_selection + 1) % count;
+        }
+    }
+
+    fn select_process_previous(&mut self) {
+        let count = self.visible_processes().len();
+        if count > 0 {
+            self.process_selection = (self.process_selection + count - 1) % count;
+        }
+    }
+
+    fn selected_process(&self) -> Option<&ProcessSnapshot> {
+        self.visible_processes()
+            .into_iter()
+            .nth(self.process_selection)
+    }
+
+    fn set_process_sort(&mut self, sort: ProcessSort) {
+        self.process_sort = sort;
+        self.process_selection = 0;
+
+        let label = match sort {
+            ProcessSort::Cpu => "CPU",
+            ProcessSort::Memory => "Mémoire",
+        };
+        self.push_log(
+            LogLevel::Info,
+            format!("Tri des processus : {label} décroissant"),
+        );
+    }
+
+    fn reset_process_selection(&mut self) {
+        self.process_selection = 0;
+    }
+
+    fn begin_kill_confirmation(&mut self) {
+        let target = self.selected_process().map(|process| KillTarget {
+            pid: process.pid,
+            name: process.name.clone(),
+        });
+        let Some(target) = target else {
+            return;
+        };
+
+        let pid = target.pid;
+        let name = target.name.as_str();
+        self.push_log(
+            LogLevel::Info,
+            format!("Confirmation demandée pour terminer {name} (PID {pid})"),
+        );
+        self.pending_kill = Some(target);
+    }
+
+    fn handle_kill_confirmation(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.confirm_kill();
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.cancel_kill();
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_kill(&mut self) {
+        let Some(target) = self.pending_kill.take() else {
+            return;
+        };
+
+        let pid = target.pid;
+        let name = target.name.as_str();
+        self.push_log(
+            LogLevel::Info,
+            format!("Terminaison demandée : {name} (PID {pid})"),
+        );
+        self.kill_request = Some(target);
+    }
+
+    fn cancel_kill(&mut self) {
+        let Some(target) = self.pending_kill.take() else {
+            return;
+        };
+
+        let pid = target.pid;
+        let name = target.name.as_str();
+        self.push_log(
+            LogLevel::Info,
+            format!("Terminaison annulée : {name} (PID {pid})"),
+        );
+    }
+
+    fn handle_search_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Esc => {
+                self.search_active = false;
+                self.process_filter.clear();
+                self.reset_process_selection();
+                self.push_log(LogLevel::Info, "Recherche effacée");
+            }
+            KeyCode::Enter => {
+                self.search_active = false;
+                if !self.process_filter.is_empty() {
+                    let filter = self.process_filter.clone();
+                    self.push_log(LogLevel::Info, format!("Filtre appliqué : {filter}"));
+                }
+            }
+            KeyCode::Backspace => {
+                if self.process_filter.pop().is_some() {
+                    self.reset_process_selection();
+                }
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                self.process_filter.push(character);
+                self.reset_process_selection();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_services_search_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Esc => {
+                self.services_search_active = false;
+                self.services_filter.clear();
+                self.services_selection = 0;
+                self.request_journal_for_selection();
+                self.push_log(LogLevel::Info, "Recherche services effacée");
+            }
+            KeyCode::Enter => {
+                self.services_search_active = false;
+                if !self.services_filter.is_empty() {
+                    let filter = self.services_filter.clone();
+                    self.push_log(
+                        LogLevel::Info,
+                        format!("Filtre services appliqué : {filter}"),
+                    );
+                }
+            }
+            KeyCode::Backspace => {
+                if self.services_filter.pop().is_some() {
+                    self.services_selection = 0;
+                    self.request_journal_for_selection();
+                }
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                self.services_filter.push(character);
+                self.services_selection = 0;
+                self.request_journal_for_selection();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_ports_search_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Esc => {
+                self.ports_search_active = false;
+                self.ports_filter.clear();
+                self.ports_selection = 0;
+                self.push_log(LogLevel::Info, "Recherche ports effacée");
+            }
+            KeyCode::Enter => {
+                self.ports_search_active = false;
+                if !self.ports_filter.is_empty() {
+                    let filter = self.ports_filter.clone();
+                    self.push_log(LogLevel::Info, format!("Filtre ports appliqué : {filter}"));
+                }
+            }
+            KeyCode::Backspace => {
+                if self.ports_filter.pop().is_some() {
+                    self.ports_selection = 0;
+                }
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                self.ports_filter.push(character);
+                self.ports_selection = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn increase_refresh(&mut self) {
+        self.set_refresh_ms(self.refresh_interval_ms.saturating_add(REFRESH_STEP_MS));
+    }
+
+    fn decrease_refresh(&mut self) {
+        self.set_refresh_ms(self.refresh_interval_ms.saturating_sub(REFRESH_STEP_MS));
+    }
+
+    fn set_refresh_ms(&mut self, ms: u64) {
+        let clamped = ms.clamp(MIN_REFRESH_MS, MAX_REFRESH_MS);
+        if clamped == self.refresh_interval_ms {
+            return;
+        }
+
+        self.refresh_interval_ms = clamped;
+        self.config_dirty = true;
+        self.push_log(
+            LogLevel::Info,
+            format!("Intervalle de rafraîchissement : {clamped} ms"),
+        );
+    }
+
+    fn scroll_logs_up(&mut self, lines: usize) {
+        self.log_scroll = (self.log_scroll + lines).min(self.logs.len());
+    }
+
+    fn scroll_logs_down(&mut self, lines: usize) {
+        self.log_scroll = self.log_scroll.saturating_sub(lines);
+    }
+
+    fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        self.logs.push(LogEntry {
+            timestamp: timestamp(),
+            level,
+            message: message.into(),
+        });
+
+        let overflow = self.logs.len().saturating_sub(MAX_LOG_ENTRIES);
+        if overflow > 0 {
+            self.logs.drain(..overflow);
+        }
+
+        if self.log_scroll > 0 {
+            self.log_scroll = (self.log_scroll + 1).min(self.logs.len());
+        }
+    }
+}
+
+fn push_history(history: &mut VecDeque<f32>, value: f32) {
+    if history.len() >= HISTORY_LEN {
+        history.pop_front();
+    }
+    history.push_back(value);
+}
+
+fn timestamp() -> String {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_seconds = elapsed.as_secs();
+    let hours = (total_seconds / 3_600) % 24;
+    let minutes = (total_seconds / 60) % 60;
+    let seconds = total_seconds % 60;
+
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(section: Section) -> App {
+        App::new(1000, section, SystemSnapshot::default())
+    }
+
+    fn process(pid: u32, name: &str, cpu_usage: f32, memory: u64) -> ProcessSnapshot {
+        ProcessSnapshot {
+            pid,
+            name: name.to_owned(),
+            cpu_usage,
+            memory,
+            status: "En cours",
+        }
+    }
+
+    fn test_app_with_processes() -> App {
+        let system = SystemSnapshot {
+            global_cpu_usage: 10.0,
+            core_usages: vec![10.0; 4],
+            memory_used: 4 * 1024 * 1024 * 1024,
+            memory_total: 16 * 1024 * 1024 * 1024,
+            processes: vec![
+                process(10, "alpha", 1.0, 300),
+                process(20, "beta", 25.0, 100),
+                process(30, "gamma", 5.0, 500),
+                process(40, "firefox", 2.0, 200),
+            ],
+            ..SystemSnapshot::default()
+        };
+
+        App::new(1000, Section::Processes, system)
+    }
+
+    fn process_names(app: &App) -> Vec<&str> {
+        app.visible_processes()
+            .iter()
+            .map(|process| process.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn starts_on_requested_section() {
+        let app = test_app(Section::Logs);
+        assert_eq!(app.section(), Section::Logs);
+    }
+
+    #[test]
+    fn next_wraps_around() {
+        let mut app = test_app(Section::Settings);
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(app.section(), Section::Overview);
+    }
+
+    #[test]
+    fn previous_wraps_around() {
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.section(), Section::Settings);
+    }
+
+    #[test]
+    fn navigation_logs_section_changes() {
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Down);
+        let last = app.logs.last().expect("a log entry should exist");
+        assert_eq!(last.message, "Section : Performances");
+    }
+
+    #[test]
+    fn q_and_escape_request_quit() {
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Char('q'));
+        assert!(app.should_quit());
+
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Esc);
+        assert!(app.should_quit());
+    }
+
+    #[test]
+    fn refresh_interval_is_clamped_to_bounds() {
+        let mut app = test_app(Section::Settings);
+        app.set_refresh_ms(0);
+        assert_eq!(app.refresh_ms(), MIN_REFRESH_MS);
+        app.set_refresh_ms(u64::MAX);
+        assert_eq!(app.refresh_ms(), MAX_REFRESH_MS);
+    }
+
+    #[test]
+    fn plus_and_minus_stay_within_bounds() {
+        let mut app = test_app(Section::Settings);
+        app.set_refresh_ms(MIN_REFRESH_MS);
+        app.handle_key(KeyCode::Char('-'));
+        assert_eq!(app.refresh_ms(), MIN_REFRESH_MS);
+
+        app.set_refresh_ms(MAX_REFRESH_MS);
+        app.handle_key(KeyCode::Char('+'));
+        assert_eq!(app.refresh_ms(), MAX_REFRESH_MS);
+    }
+
+    #[test]
+    fn plus_and_minus_only_change_settings_section() {
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Char('+'));
+        assert_eq!(app.refresh_ms(), 1000);
+    }
+
+    #[test]
+    fn logs_scroll_and_come_back_to_latest() {
+        let mut app = test_app(Section::Logs);
+        for index in 0..30 {
+            app.push_log(LogLevel::Info, format!("entrée {index}"));
+        }
+
+        assert_eq!(
+            app.visible_logs(5)
+                .last()
+                .map(|entry| entry.message.as_str()),
+            Some("entrée 29")
+        );
+
+        app.handle_key(KeyCode::PageUp);
+        assert_eq!(
+            app.visible_logs(5)
+                .last()
+                .map(|entry| entry.message.as_str()),
+            Some("entrée 19")
+        );
+
+        app.handle_key(KeyCode::PageDown);
+        assert_eq!(
+            app.visible_logs(5)
+                .last()
+                .map(|entry| entry.message.as_str()),
+            Some("entrée 29")
+        );
+    }
+
+    #[test]
+    fn processes_are_sorted_by_cpu_descending_by_default() {
+        let app = test_app_with_processes();
+        assert_eq!(process_names(&app), ["beta", "gamma", "firefox", "alpha"]);
+    }
+
+    #[test]
+    fn m_sorts_processes_by_memory_descending() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Char('m'));
+        assert_eq!(process_names(&app), ["gamma", "alpha", "firefox", "beta"]);
+    }
+
+    #[test]
+    fn process_search_filters_by_name_case_insensitively() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Char('/'));
+        assert!(app.search_active());
+
+        for character in "FIRE".chars() {
+            app.handle_key(KeyCode::Char(character));
+        }
+
+        assert_eq!(process_names(&app), ["firefox"]);
+
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.search_active());
+        assert!(app.process_filter().is_empty());
+        assert_eq!(app.visible_processes().len(), 4);
+    }
+
+    #[test]
+    fn process_table_navigation_moves_the_selection() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.process_focus(), ProcessFocus::Table);
+
+        app.handle_key(KeyCode::Down);
+        assert_eq!(app.process_selection(), 1);
+
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.process_selection(), 0);
+
+        app.handle_key(KeyCode::Left);
+        assert_eq!(app.process_focus(), ProcessFocus::Sidebar);
+    }
+
+    #[test]
+    fn x_opens_confirmation_and_n_cancels_it() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Char('x'));
+        assert!(app.pending_kill().is_some());
+
+        app.handle_key(KeyCode::Char('n'));
+        assert!(app.pending_kill().is_none());
+        assert!(app.take_kill_request().is_none());
+    }
+
+    #[test]
+    fn confirming_with_y_queues_the_kill_request() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Char('x'));
+        app.handle_key(KeyCode::Char('y'));
+
+        let request = app.take_kill_request().expect("a kill should be queued");
+        assert_eq!(request.name, "beta");
+        assert_eq!(request.pid, 20);
+    }
+
+    #[test]
+    fn history_keeps_the_last_sixty_measurements() {
+        let mut app = test_app_with_processes();
+
+        for index in 0..100_u64 {
+            let snapshot = SystemSnapshot {
+                global_cpu_usage: index as f32,
+                memory_used: index,
+                memory_total: 100,
+                ..SystemSnapshot::default()
+            };
+            app.apply_snapshot(snapshot);
+        }
+
+        assert_eq!(app.cpu_history().len(), HISTORY_LEN);
+        assert_eq!(app.cpu_history().back().copied(), Some(99.0));
+        assert_eq!(app.ram_history().len(), HISTORY_LEN);
+        assert_eq!(app.ram_history().back().copied(), Some(99.0));
+    }
+
+    fn service(unit: &str, active: &str, sub: &str) -> ServiceUnit {
+        ServiceUnit {
+            unit: unit.to_owned(),
+            load: "loaded".to_owned(),
+            active: active.to_owned(),
+            sub: sub.to_owned(),
+            description: format!("Description de {unit}"),
+        }
+    }
+
+    fn test_app_with_services() -> App {
+        let mut app = App::new(1000, Section::Services, SystemSnapshot::default());
+        app.apply_services(vec![
+            service("nginx.service", "active", "running"),
+            service("broken.service", "failed", "failed"),
+            service("old.service", "inactive", "dead"),
+        ]);
+        let _ = app.take_services_journal_request();
+        let _ = app.take_services_refresh_request();
+        app
+    }
+
+    fn service_names(app: &App) -> Vec<String> {
+        app.visible_services()
+            .iter()
+            .map(|service| service.unit.clone())
+            .collect()
+    }
+
+    #[test]
+    fn services_tab_starts_focused_and_requests_a_refresh() {
+        let mut app = App::new(1000, Section::Services, SystemSnapshot::default());
+        assert_eq!(app.services_focus(), ServicesFocus::Table);
+        assert!(app.take_services_refresh_request());
+    }
+
+    #[test]
+    fn service_navigation_moves_the_selection_and_queues_the_journal() {
+        let mut app = test_app_with_services();
+        assert_eq!(app.services_selection(), 0);
+
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(app.services_selection(), 1);
+        assert_eq!(
+            app.take_services_journal_request().as_deref(),
+            Some("broken.service")
+        );
+
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.services_selection(), 0);
+        assert_eq!(
+            app.take_services_journal_request().as_deref(),
+            Some("nginx.service")
+        );
+    }
+
+    #[test]
+    fn f_toggles_failed_services_only() {
+        let mut app = test_app_with_services();
+        app.handle_key(KeyCode::Char('j'));
+
+        app.handle_key(KeyCode::Char('f'));
+        assert!(app.services_only_failed());
+        assert_eq!(service_names(&app), ["broken.service"]);
+        assert_eq!(app.services_selection(), 0);
+
+        app.handle_key(KeyCode::Char('f'));
+        assert!(!app.services_only_failed());
+        assert_eq!(app.visible_services().len(), 3);
+    }
+
+    #[test]
+    fn services_search_filters_name_and_description() {
+        let mut app = test_app_with_services();
+        app.handle_key(KeyCode::Char('/'));
+        assert!(app.services_search_active());
+
+        for character in "BROKEN".chars() {
+            app.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(service_names(&app), ["broken.service"]);
+        assert_eq!(
+            app.take_services_journal_request().as_deref(),
+            Some("broken.service")
+        );
+
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.services_search_active());
+        assert!(app.services_filter().is_empty());
+        assert_eq!(app.visible_services().len(), 3);
+        assert_eq!(
+            app.take_services_journal_request().as_deref(),
+            Some("nginx.service")
+        );
+    }
+
+    #[test]
+    fn r_requests_an_immediate_services_refresh() {
+        let mut app = test_app_with_services();
+        assert!(!app.take_services_refresh_request());
+
+        app.handle_key(KeyCode::Char('r'));
+
+        assert!(app.take_services_refresh_request());
+    }
+
+    #[test]
+    fn apply_services_keeps_the_selected_unit_when_possible() {
+        let mut app = test_app_with_services();
+        app.handle_key(KeyCode::Char('j'));
+        let _ = app.take_services_journal_request();
+
+        app.apply_services(vec![
+            service("new.service", "active", "running"),
+            service("broken.service", "failed", "failed"),
+            service("old.service", "inactive", "dead"),
+        ]);
+
+        assert_eq!(app.services_selection(), 1);
+        assert_eq!(
+            app.take_services_journal_request().as_deref(),
+            Some("broken.service")
+        );
+    }
+
+    #[test]
+    fn journal_results_for_another_unit_are_ignored() {
+        let mut app = test_app_with_services();
+
+        app.apply_services_journal("old.service", vec!["hors sujet".to_owned()]);
+
+        assert!(app.services_journal().is_empty());
+        assert_eq!(app.services_journal_unit(), Some("nginx.service"));
+    }
+
+    fn socket(port: u16, state: &str, process_name: &str) -> SocketInfo {
+        SocketInfo {
+            protocol: "tcp".to_owned(),
+            state: state.to_owned(),
+            local_addr: "0.0.0.0".to_owned(),
+            local_port: port,
+            peer_addr: "0.0.0.0:*".to_owned(),
+            process_name: process_name.to_owned(),
+            pid: if process_name == "-" {
+                None
+            } else {
+                Some(1_000 + u32::from(port))
+            },
+        }
+    }
+
+    fn test_app_with_ports() -> App {
+        let mut app = App::new(1000, Section::Ports, SystemSnapshot::default());
+        app.apply_ports(vec![
+            socket(22, "LISTEN", "sshd"),
+            socket(11434, "LISTEN", "ollama"),
+            socket(50000, "ESTAB", "chrome"),
+            socket(5353, "UNCONN", "-"),
+        ]);
+        let _ = app.take_ports_refresh_request();
+        app
+    }
+
+    fn socket_ports(app: &App) -> Vec<u16> {
+        app.visible_ports()
+            .iter()
+            .map(|socket| socket.local_port)
+            .collect()
+    }
+
+    #[test]
+    fn ports_tab_starts_focused_and_requests_a_refresh() {
+        let mut app = App::new(1000, Section::Ports, SystemSnapshot::default());
+        assert_eq!(app.ports_focus(), PortsFocus::Table);
+        assert!(app.take_ports_refresh_request());
+    }
+
+    #[test]
+    fn port_navigation_moves_the_selection() {
+        let mut app = test_app_with_ports();
+        assert_eq!(app.ports_selection(), 0);
+
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(app.ports_selection(), 1);
+
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.ports_selection(), 0);
+    }
+
+    #[test]
+    fn l_toggles_listening_sockets_only() {
+        let mut app = test_app_with_ports();
+
+        app.handle_key(KeyCode::Char('l'));
+        assert!(app.ports_only_listening());
+        assert_eq!(socket_ports(&app), [22, 11434]);
+        assert_eq!(app.ports_selection(), 0);
+
+        app.handle_key(KeyCode::Char('l'));
+        assert!(!app.ports_only_listening());
+        assert_eq!(app.visible_ports().len(), 4);
+    }
+
+    #[test]
+    fn ports_search_filters_by_port_or_process() {
+        let mut app = test_app_with_ports();
+        app.handle_key(KeyCode::Char('/'));
+        assert!(app.ports_search_active());
+
+        for character in "11434".chars() {
+            app.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(socket_ports(&app), [11434]);
+
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.ports_search_active());
+        assert!(app.ports_filter().is_empty());
+        assert_eq!(app.visible_ports().len(), 4);
+
+        app.handle_key(KeyCode::Char('/'));
+        for character in "CHROME".chars() {
+            app.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(socket_ports(&app), [50000]);
+    }
+
+    #[test]
+    fn r_requests_an_immediate_ports_refresh() {
+        let mut app = test_app_with_ports();
+        assert!(!app.take_ports_refresh_request());
+
+        app.handle_key(KeyCode::Char('r'));
+
+        assert!(app.take_ports_refresh_request());
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored() {
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Char('x'));
+        assert_eq!(app.section(), Section::Overview);
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn t_cycles_theme_globally_and_marks_config_dirty() {
+        let mut app = test_app(Section::Overview);
+        assert_eq!(app.theme_kind(), ThemeKind::Default);
+        assert!(!app.take_config_dirty());
+
+        app.handle_key(KeyCode::Char('t'));
+
+        assert_eq!(app.theme_kind(), ThemeKind::CatppuccinMocha);
+        assert!(app.take_config_dirty());
+        assert!(!app.take_config_dirty());
+        assert_eq!(
+            app.logs.last().map(|entry| entry.message.as_str()),
+            Some("Thème : Catppuccin Mocha")
+        );
+    }
+
+    #[test]
+    fn settings_arrows_switch_theme() {
+        let mut app = test_app(Section::Settings);
+
+        app.handle_key(KeyCode::Left);
+        assert_eq!(app.theme_kind(), ThemeKind::Matrix);
+
+        app.handle_key(KeyCode::Right);
+        assert_eq!(app.theme_kind(), ThemeKind::Default);
+    }
+
+    #[test]
+    fn search_mode_swallows_the_theme_shortcut() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Char('/'));
+        app.handle_key(KeyCode::Char('t'));
+
+        assert_eq!(app.theme_kind(), ThemeKind::Default);
+        assert_eq!(app.process_filter(), "t");
+    }
+
+    #[test]
+    fn refresh_change_marks_config_dirty() {
+        let mut app = test_app(Section::Settings);
+        assert!(!app.take_config_dirty());
+
+        app.handle_key(KeyCode::Char('+'));
+
+        assert_eq!(app.refresh_ms(), 1250);
+        assert!(app.take_config_dirty());
+    }
+}

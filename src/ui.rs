@@ -1,0 +1,1667 @@
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{
+        Block, Cell, Clear, Gauge, List, ListItem, ListState, Padding, Paragraph, Row, Sparkline,
+        Table, TableState, Wrap,
+    },
+};
+
+use crate::app::{
+    App, LogEntry, LogLevel, MAX_REFRESH_MS, MIN_REFRESH_MS, PortsFocus, ProcessFocus, ProcessSort,
+    Section, ServicesFocus,
+};
+use crate::config::AlertThresholds;
+use crate::ports::{AddressScope, SocketInfo};
+use crate::services::ServiceUnit;
+use crate::system::{
+    SystemSnapshot, ThermalLevel, cpu_ratio, format_megabytes, format_rate, format_remaining_time,
+    format_size, format_temperature, format_uptime,
+};
+use crate::theme::Theme;
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let theme = app.theme();
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    render_header(frame, header, app, theme);
+    render_body(frame, body, app, theme);
+    render_footer(frame, footer, app, theme);
+    render_kill_popup(frame, app, theme);
+}
+
+fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let block = Block::bordered()
+        .border_style(Style::new().fg(theme.border_active))
+        .title(
+            Line::from(" Tableau de bord CLI ")
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        );
+    let inner = block.inner(area);
+
+    frame.render_widget(block, area);
+
+    let [left, center, right] = Layout::horizontal([
+        Constraint::Percentage(40),
+        Constraint::Percentage(35),
+        Constraint::Percentage(25),
+    ])
+    .areas(inner);
+
+    let host_name = &app.system().host_name;
+    frame.render_widget(
+        Paragraph::new(format!("Hôte : {host_name}")).style(Style::new().fg(theme.dim)),
+        left,
+    );
+
+    let active_alerts = app.active_alerts();
+    if !active_alerts.is_empty() {
+        let count = active_alerts.len();
+        let first = &active_alerts[0].message;
+        let text = if count > 1 {
+            format!("[! {count} ALERTES : {first} +{}]", count - 1)
+        } else {
+            format!("[! 1 ALERTE : {first}]")
+        };
+        frame.render_widget(
+            Paragraph::new(text)
+                .centered()
+                .style(Style::new().fg(theme.critical).add_modifier(Modifier::BOLD)),
+            center,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(""), center);
+    }
+
+    let refresh_ms = app.refresh_ms();
+    frame.render_widget(
+        Paragraph::new(format!("Rafraîchissement : {refresh_ms} ms"))
+            .right_aligned()
+            .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        right,
+    );
+}
+
+fn render_body(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let [sidebar, main] =
+        Layout::horizontal([Constraint::Percentage(25), Constraint::Percentage(75)]).areas(area);
+
+    render_sidebar(frame, sidebar, app, theme);
+    render_main(frame, main, app, theme);
+}
+
+fn render_sidebar(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let items = Section::ALL
+        .iter()
+        .map(|section| ListItem::new(section.title()));
+
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .title(
+                    Line::from(" Navigation ")
+                        .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                )
+                .border_style(Style::new().fg(theme.border_inactive)),
+        )
+        .style(Style::new().fg(theme.text))
+        .highlight_symbol("▶ ")
+        .highlight_style(
+            Style::new()
+                .fg(theme.selection_text)
+                .bg(theme.selection)
+                .add_modifier(Modifier::BOLD),
+        );
+
+    let mut state = ListState::default();
+    state.select(Some(app.selected()));
+
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn render_main(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let title = app.section().title();
+    let block = Block::bordered()
+        .title(
+            Line::from(format!(" {title} "))
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(theme.border_active))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+
+    frame.render_widget(block, area);
+
+    match app.section() {
+        Section::Overview => render_overview(frame, inner, app, theme),
+        Section::Performance => render_performance(frame, inner, app, theme),
+        Section::Logs => render_logs(frame, inner, app, theme),
+        Section::Processes => render_processes(frame, inner, app, theme),
+        Section::Services => render_services(frame, inner, app, theme),
+        Section::Ports => render_ports(frame, inner, app, theme),
+        Section::Network => render_network_disks(frame, inner, app, theme),
+        Section::Settings => render_settings(frame, inner, app, theme),
+    }
+}
+
+fn render_overview(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let system = app.system();
+    let os = format!("{} {}", system.os_name, system.os_version);
+    let cores = system.core_usages.len().to_string();
+    let uptime = format_uptime(system.uptime);
+    let refresh_count = app.refresh_count().to_string();
+
+    let lines = vec![
+        info_line(theme, "OS", &os, theme.accent),
+        info_line(theme, "Noyau", &system.kernel_version, theme.accent),
+        info_line(theme, "Hôte", &system.host_name, theme.accent),
+        info_line(theme, "Processeur", &system.cpu_brand, theme.accent),
+        info_line(theme, "Architecture", &system.cpu_arch, theme.dim),
+        info_line(theme, "Cœurs logiques", &cores, theme.dim),
+        info_line(theme, "Uptime", &uptime, theme.ok),
+        info_line(theme, "Rafraîchissements", &refresh_count, theme.dim),
+    ];
+
+    let [info_area, summary_area, hardware_area] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(3),
+        Constraint::Length(4),
+    ])
+    .areas(area);
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), info_area);
+
+    render_hardware(frame, hardware_area, app, theme);
+
+    let [cpu_area, ram_area] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .areas(summary_area);
+
+    let cpu_usage = system.global_cpu_usage;
+    let cpu_value = cpu_ratio(cpu_usage);
+    render_gauge(
+        frame,
+        cpu_area,
+        theme,
+        "CPU global",
+        cpu_value,
+        format!("{cpu_usage:.0}%"),
+        gauge_color(theme, cpu_value),
+    );
+
+    let ram_value = system.memory_ratio();
+    let used = format_size(system.memory_used);
+    let total = format_size(system.memory_total);
+    render_gauge(
+        frame,
+        ram_area,
+        theme,
+        "RAM",
+        ram_value,
+        format!("{used} / {total}"),
+        gauge_color(theme, ram_value),
+    );
+}
+
+fn render_hardware(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let system = app.system();
+    let block = Block::bordered()
+        .title(
+            Line::from(" Matériel & Énergie ")
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(theme.border_inactive));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let [temperature_area, battery_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+
+    let max_temperature = system.max_temperature();
+    let temperature_text = format!("Température max : {}", format_temperature(max_temperature));
+    let temperature_style = match max_temperature {
+        Some(value) => Style::new()
+            .fg(temperature_color(
+                theme,
+                ThermalLevel::from_temperature(value),
+            ))
+            .add_modifier(Modifier::BOLD),
+        None => Style::new().fg(theme.dim),
+    };
+    frame.render_widget(
+        Paragraph::new(temperature_text).style(temperature_style),
+        temperature_area,
+    );
+
+    if battery_area.height == 0 {
+        return;
+    }
+
+    match system.battery.as_ref() {
+        Some(battery) => {
+            let ratio = (f64::from(battery.charge_percent) / 100.0).clamp(0.0, 1.0);
+            let remaining = match battery.time_remaining {
+                Some(_) => format!(" · {}", format_remaining_time(battery.time_remaining)),
+                None => String::new(),
+            };
+            let label = format!(
+                "{:.0}% — {} — {:.1} W{remaining}",
+                battery.charge_percent,
+                battery.state.label(),
+                battery.power_watts
+            );
+
+            let gauge = Gauge::default()
+                .gauge_style(Style::new().fg(battery_color(theme, ratio)))
+                .ratio(ratio)
+                .label(label);
+            frame.render_widget(gauge, battery_area);
+        }
+        None => frame.render_widget(
+            Paragraph::new("Alimentation secteur / Aucune batterie détectée")
+                .style(Style::new().fg(theme.dim)),
+            battery_area,
+        ),
+    }
+}
+
+fn render_performance(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let system = app.system();
+    let [ram_area, history_area, sensors_area] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(6),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+
+    let ram_value = system.memory_ratio();
+    let used = format_size(system.memory_used);
+    let total = format_size(system.memory_total);
+    let percentage = ram_value * 100.0;
+    render_gauge(
+        frame,
+        ram_area,
+        theme,
+        "Mémoire RAM",
+        ram_value,
+        format!("{used} / {total} ({percentage:.0}%)"),
+        gauge_color(theme, ram_value),
+    );
+
+    render_history(frame, history_area, app, theme);
+
+    let [cores_area, thermal_area] =
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .areas(sensors_area);
+    render_cpu_cores(frame, cores_area, system, theme);
+    render_thermal(frame, thermal_area, system, theme);
+}
+
+fn render_thermal(frame: &mut Frame, area: Rect, system: &SystemSnapshot, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let block = Block::bordered()
+        .title(
+            Line::from(format!(" Capteurs thermiques — {} ", system.thermal.len()))
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(theme.border_inactive));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if system.thermal.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Aucune sonde thermique exposée").style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    let header = Row::new(vec![
+        Cell::from("Sonde"),
+        Cell::from("Temp."),
+        Cell::from("Critique"),
+    ])
+    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD));
+
+    let rows = system.thermal.iter().map(|sensor| {
+        let style = match sensor.temperature {
+            Some(value) => Style::new().fg(temperature_color(
+                theme,
+                ThermalLevel::from_temperature(value),
+            )),
+            None => Style::new().fg(theme.dim),
+        };
+
+        Row::new(vec![
+            Cell::from(sensor.label.clone()),
+            Cell::from(format_temperature(sensor.temperature)).style(style),
+            Cell::from(format_temperature(sensor.critical)).style(Style::new().fg(theme.dim)),
+        ])
+    });
+
+    let widths = [
+        Constraint::Min(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
+    ];
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Style::new().fg(theme.text));
+    frame.render_widget(table, inner);
+}
+
+fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let [cpu_area, ram_area] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
+
+    let cpu_data: Vec<u64> = app
+        .cpu_history()
+        .iter()
+        .map(|value| value.round() as u64)
+        .collect();
+    let ram_data: Vec<u64> = app
+        .ram_history()
+        .iter()
+        .map(|value| value.round() as u64)
+        .collect();
+
+    let cpu = Sparkline::default()
+        .block(
+            Block::bordered()
+                .title(
+                    Line::from(" CPU — 60 mesures ")
+                        .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                )
+                .border_style(Style::new().fg(theme.border_inactive)),
+        )
+        .data(cpu_data)
+        .max(100)
+        .style(Style::new().fg(theme.ok));
+    frame.render_widget(cpu, cpu_area);
+
+    let ram = Sparkline::default()
+        .block(
+            Block::bordered()
+                .title(
+                    Line::from(" RAM — 60 mesures ")
+                        .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                )
+                .border_style(Style::new().fg(theme.border_inactive)),
+        )
+        .data(ram_data)
+        .max(100)
+        .style(Style::new().fg(theme.accent));
+    frame.render_widget(ram, ram_area);
+}
+
+fn render_cpu_cores(frame: &mut Frame, area: Rect, system: &SystemSnapshot, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    if system.core_usages.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Aucun cœur CPU détecté").style(Style::new().fg(theme.dim)),
+            area,
+        );
+        return;
+    }
+
+    const GAUGE_HEIGHT: u16 = 3;
+    let gauge_height = GAUGE_HEIGHT.min(area.height);
+    let rows = (area.height / gauge_height).max(1) as usize;
+    let columns = system.core_usages.len().div_ceil(rows);
+    let column_width = area.width / columns as u16;
+
+    for (index, usage) in system.core_usages.iter().enumerate() {
+        let row = index % rows;
+        let column = index / rows;
+        let offset_x = column as u16 * column_width;
+        let width = if column + 1 == columns {
+            area.width.saturating_sub(offset_x)
+        } else {
+            column_width
+        };
+        let rect = Rect::new(
+            area.x + offset_x,
+            area.y + row as u16 * gauge_height,
+            width,
+            gauge_height,
+        );
+
+        let value = cpu_ratio(*usage);
+        let percentage = value * 100.0;
+        render_gauge(
+            frame,
+            rect,
+            theme,
+            &format!("Cœur {index}"),
+            value,
+            format!("{percentage:.0}%"),
+            gauge_color(theme, value),
+        );
+    }
+}
+
+fn render_network_disks(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let [network_area, disks_area] =
+        Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
+
+    render_networks(frame, network_area, app, theme);
+    render_disks(frame, disks_area, app, theme);
+}
+
+fn render_networks(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let system = app.system();
+    let [history_area, table_area] =
+        Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).areas(area);
+
+    let download_data: Vec<u64> = system.network_download_history.iter().copied().collect();
+    let upload_data: Vec<u64> = system.network_upload_history.iter().copied().collect();
+    let download_max = download_data.iter().copied().max().unwrap_or(0).max(1);
+    let upload_max = upload_data.iter().copied().max().unwrap_or(0).max(1);
+    let current_download = download_data.last().copied().unwrap_or(0);
+    let current_upload = upload_data.last().copied().unwrap_or(0);
+
+    let [download_area, upload_area] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .areas(history_area);
+
+    let download = Sparkline::default()
+        .block(
+            Block::bordered()
+                .title(
+                    Line::from(format!(
+                        " ↓ {} — 60 mesures ",
+                        format_rate(current_download)
+                    ))
+                    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                )
+                .border_style(Style::new().fg(theme.border_inactive)),
+        )
+        .data(download_data)
+        .max(download_max)
+        .style(Style::new().fg(theme.accent));
+    frame.render_widget(download, download_area);
+
+    let upload = Sparkline::default()
+        .block(
+            Block::bordered()
+                .title(
+                    Line::from(format!(" ↑ {} — 60 mesures ", format_rate(current_upload)))
+                        .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                )
+                .border_style(Style::new().fg(theme.border_inactive)),
+        )
+        .data(upload_data)
+        .max(upload_max)
+        .style(Style::new().fg(theme.ok));
+    frame.render_widget(upload, upload_area);
+
+    if table_area.height == 0 {
+        return;
+    }
+
+    if system.networks.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Aucune interface réseau active détectée")
+                .style(Style::new().fg(theme.dim)),
+            table_area,
+        );
+        return;
+    }
+
+    let header = Row::new(vec![
+        Cell::from("Interface"),
+        Cell::from("↓ Débit"),
+        Cell::from("↑ Débit"),
+        Cell::from("Reçu"),
+        Cell::from("Envoyé"),
+    ])
+    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD));
+
+    let rows = system.networks.iter().map(|interface| {
+        Row::new(vec![
+            Cell::from(interface.name.clone()),
+            Cell::from(format_rate(interface.download_rate)),
+            Cell::from(format_rate(interface.upload_rate)),
+            Cell::from(format_size(interface.total_received)),
+            Cell::from(format_size(interface.total_transmitted)),
+        ])
+    });
+
+    let widths = [
+        Constraint::Min(8),
+        Constraint::Length(11),
+        Constraint::Length(11),
+        Constraint::Length(10),
+        Constraint::Length(10),
+    ];
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Style::new().fg(theme.text));
+    frame.render_widget(table, table_area);
+}
+
+fn render_disks(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let disks = &app.system().disks;
+    let block = Block::bordered()
+        .title(
+            Line::from(format!(" Disques — {} partition(s) ", disks.len()))
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(theme.border_inactive));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if disks.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Aucune partition montée détectée").style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    const GAUGE_HEIGHT: u16 = 3;
+    let visible = inner.height / GAUGE_HEIGHT;
+    if visible == 0 {
+        return;
+    }
+
+    for (index, disk) in disks.iter().take(visible as usize).enumerate() {
+        let rect = Rect::new(
+            inner.x,
+            inner.y + index as u16 * GAUGE_HEIGHT,
+            inner.width,
+            GAUGE_HEIGHT,
+        );
+
+        let ratio = disk.usage_ratio();
+        let used = format_size(disk.used_space);
+        let total = format_size(disk.total_space);
+        let free = format_size(disk.available_space);
+        let title = format!("{} — {}", disk.mount_point, disk.file_system);
+        render_gauge(
+            frame,
+            rect,
+            theme,
+            &title,
+            ratio,
+            format!("{used} / {total} ({:.0}%) — {free} libres", ratio * 100.0),
+            disk_gauge_color(theme, ratio),
+        );
+    }
+}
+
+fn render_ports(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let [summary_area, table_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+
+    render_ports_summary(frame, summary_area, app, theme);
+    render_ports_table(frame, table_area, app, theme);
+}
+
+fn render_ports_summary(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let filter = app.ports_filter();
+    let line = if app.ports_search_active() {
+        Line::from(Span::styled(
+            format!("/ Recherche : {filter}_"),
+            Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(error) = app.ports_error() {
+        Line::from(Span::styled(
+            format!("ss indisponible — {error}"),
+            Style::new().fg(theme.critical),
+        ))
+    } else if !app.ports_loaded() {
+        Line::from(Span::styled(
+            "Chargement des ports et connexions…",
+            Style::new().fg(theme.dim),
+        ))
+    } else {
+        let summary = app.ports_summary();
+        let mode = if app.ports_only_listening() {
+            "écoute uniquement"
+        } else {
+            "tous les sockets"
+        };
+
+        let mut spans = vec![
+            Span::styled(
+                format!("{} port(s) en écoute", summary.listening),
+                Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::new().fg(theme.dim)),
+            Span::styled(
+                format!("{} connexion(s) établie(s)", summary.established),
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  {} socket(s) — {mode}", summary.total),
+                Style::new().fg(theme.dim),
+            ),
+        ];
+
+        if !filter.is_empty() {
+            spans.push(Span::styled(
+                format!(" — filtre « {filter} »"),
+                Style::new().fg(theme.dim),
+            ));
+        }
+
+        Line::from(spans)
+    };
+
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_ports_table(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let sockets = app.visible_ports();
+    let focused = app.ports_focus() == PortsFocus::Table;
+    let block = Block::bordered()
+        .title(
+            Line::from(" Sockets ")
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(if focused {
+            theme.border_active
+        } else {
+            theme.border_inactive
+        }));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if sockets.is_empty() {
+        let message = if !app.ports_loaded() {
+            "Chargement des ports et connexions…"
+        } else if app.ports_error().is_some() {
+            "Liste des sockets indisponible"
+        } else {
+            "Aucun socket ne correspond aux filtres"
+        };
+        frame.render_widget(
+            Paragraph::new(message).style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    let header = Row::new(vec![
+        Cell::from("Proto"),
+        Cell::from("État"),
+        Cell::from("Adresse locale"),
+        Cell::from("Port"),
+        Cell::from("Adresse distante"),
+        Cell::from("Processus (PID)"),
+    ])
+    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD));
+
+    let rows = sockets.iter().map(|socket| {
+        let port = if socket.local_port == 0 {
+            "*".to_owned()
+        } else {
+            socket.local_port.to_string()
+        };
+        let process_style = if socket.pid.is_some() {
+            Style::new().fg(theme.text)
+        } else {
+            Style::new().fg(theme.dim)
+        };
+
+        Row::new(vec![
+            Cell::from(socket.protocol.clone()),
+            Cell::from(socket.state.clone()).style(socket_state_style(theme, socket)),
+            Cell::from(socket.local_addr.clone())
+                .style(address_scope_style(theme, socket.address_scope())),
+            Cell::from(port),
+            Cell::from(socket.peer_addr.clone()),
+            Cell::from(socket.process_label()).style(process_style),
+        ])
+        .style(Style::new().fg(theme.text))
+    });
+
+    let widths = [
+        Constraint::Length(5),
+        Constraint::Length(10),
+        Constraint::Min(10),
+        Constraint::Length(5),
+        Constraint::Min(10),
+        Constraint::Min(10),
+    ];
+
+    let highlight_style = if focused {
+        Style::new()
+            .fg(theme.selection_text)
+            .bg(theme.selection)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.text)
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Style::new().fg(theme.text))
+        .row_highlight_style(highlight_style)
+        .highlight_symbol(if focused { "▶ " } else { "  " });
+
+    let mut state = TableState::default();
+    state.select(Some(
+        app.ports_selection().min(sockets.len().saturating_sub(1)),
+    ));
+    frame.render_stateful_widget(table, inner, &mut state);
+}
+
+fn socket_state_style(theme: Theme, socket: &SocketInfo) -> Style {
+    if socket.is_listening() {
+        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD)
+    } else if socket.is_established() {
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.dim)
+    }
+}
+
+fn address_scope_style(theme: Theme, scope: AddressScope) -> Style {
+    match scope {
+        AddressScope::Exposed => Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+        AddressScope::Loopback => Style::new().fg(theme.dim),
+        AddressScope::Specific => Style::new().fg(theme.text),
+    }
+}
+
+fn render_services(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let [table_area, preview_area] =
+        Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area);
+
+    render_service_table(frame, table_area, app, theme);
+    render_service_preview(frame, preview_area, app, theme);
+}
+
+fn render_service_table(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let [status_area, table_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+
+    let summary = app.services_summary();
+    let filter = app.services_filter();
+    let status_text = if app.services_search_active() {
+        format!("/ Recherche : {filter}_")
+    } else if let Some(error) = app.services_error() {
+        format!("systemctl indisponible — {error}")
+    } else if !app.services_loaded() {
+        "Chargement des services systemd…".to_owned()
+    } else {
+        let mode = if app.services_only_failed() {
+            "échecs uniquement"
+        } else {
+            "tous les services"
+        };
+        let filter_label = if filter.is_empty() {
+            String::new()
+        } else {
+            format!(" — filtre « {filter} »")
+        };
+        format!(
+            "{} services — {} actif(s) · {} en échec — {mode}{filter_label}",
+            summary.total, summary.active, summary.failed
+        )
+    };
+
+    let status_style = if app.services_search_active() {
+        Style::new().fg(theme.warning).add_modifier(Modifier::BOLD)
+    } else if app.services_error().is_some() {
+        Style::new().fg(theme.critical)
+    } else {
+        Style::new().fg(theme.dim)
+    };
+    frame.render_widget(Paragraph::new(status_text).style(status_style), status_area);
+
+    let services = app.visible_services();
+    let focused = app.services_focus() == ServicesFocus::Table;
+    let block = Block::bordered()
+        .title(
+            Line::from(" Services ")
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(if focused {
+            theme.border_active
+        } else {
+            theme.border_inactive
+        }));
+    let inner = block.inner(table_area);
+    frame.render_widget(block, table_area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if services.is_empty() {
+        let message = if !app.services_loaded() {
+            "Chargement des services systemd…"
+        } else if app.services_error().is_some() {
+            "Liste des services indisponible"
+        } else if app.services_only_failed() && filter.is_empty() {
+            "Aucun service en échec"
+        } else {
+            "Aucun service ne correspond aux filtres"
+        };
+        frame.render_widget(
+            Paragraph::new(message).style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    let header = Row::new(vec![
+        Cell::from("Service"),
+        Cell::from("Chargement"),
+        Cell::from("Actif"),
+        Cell::from("Sous-état"),
+        Cell::from("Description"),
+    ])
+    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD));
+
+    let rows = services.iter().map(|service| {
+        let description = if service.description.trim().is_empty() {
+            "—".to_owned()
+        } else {
+            service.description.clone()
+        };
+
+        Row::new(vec![
+            Cell::from(service.unit.clone()),
+            Cell::from(service.load.clone()),
+            Cell::from(service.active.clone()),
+            Cell::from(service.sub.clone()),
+            Cell::from(description),
+        ])
+        .style(service_row_style(theme, service))
+    });
+
+    let widths = [
+        Constraint::Min(20),
+        Constraint::Length(10),
+        Constraint::Length(8),
+        Constraint::Length(10),
+        Constraint::Min(12),
+    ];
+
+    let highlight_style = if focused {
+        Style::new()
+            .fg(theme.selection_text)
+            .bg(theme.selection)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.text)
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Style::new().fg(theme.text))
+        .row_highlight_style(highlight_style)
+        .highlight_symbol(if focused { "▶ " } else { "  " });
+
+    let mut state = TableState::default();
+    state.select(Some(
+        app.services_selection()
+            .min(services.len().saturating_sub(1)),
+    ));
+    frame.render_stateful_widget(table, inner, &mut state);
+}
+
+fn render_service_preview(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let unit = app.services_journal_unit();
+    let title = match unit {
+        Some(unit) => format!(" Aperçu journalctl — {unit} "),
+        None => " Aperçu journalctl ".to_owned(),
+    };
+    let block = Block::bordered()
+        .title(Line::from(title).style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)))
+        .border_style(Style::new().fg(theme.border_inactive));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if app.visible_services().is_empty() {
+        frame.render_widget(
+            Paragraph::new("Aucun service sélectionné").style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    if let Some(error) = app.services_journal_error() {
+        frame.render_widget(
+            Paragraph::new(format!("journalctl indisponible : {error}"))
+                .style(Style::new().fg(theme.critical)),
+            inner,
+        );
+        return;
+    }
+
+    let journal = app.services_journal();
+    if journal.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Aucune entrée récente").style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    let height = inner.height as usize;
+    let start = journal.len().saturating_sub(height);
+    let lines: Vec<Line> = journal[start..]
+        .iter()
+        .map(|line| Line::from(Span::styled(line.clone(), Style::new().fg(theme.text))))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn service_row_style(theme: Theme, service: &ServiceUnit) -> Style {
+    if service.is_failed() {
+        Style::new().fg(theme.critical).add_modifier(Modifier::BOLD)
+    } else if service.is_running() {
+        Style::new().fg(theme.ok)
+    } else if service.is_inactive() {
+        Style::new().fg(theme.dim)
+    } else {
+        Style::new().fg(theme.text)
+    }
+}
+
+fn render_logs(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let [list_area, status_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+
+    let entries = app.visible_logs(list_area.height as usize);
+    let items = entries.iter().map(|entry| log_item(entry, theme));
+    frame.render_widget(
+        List::new(items).style(Style::new().fg(theme.text)),
+        list_area,
+    );
+
+    let scroll = app.log_scroll();
+    let status = if scroll == 0 {
+        "Derniers événements — PgUp/u pour remonter".to_owned()
+    } else {
+        format!("{scroll} ligne(s) au-dessus — PgDn/d pour redescendre")
+    };
+    frame.render_widget(
+        Paragraph::new(status)
+            .right_aligned()
+            .style(Style::new().fg(theme.dim)),
+        status_area,
+    );
+}
+
+fn log_item(entry: &LogEntry, theme: Theme) -> ListItem<'_> {
+    let timestamp = &entry.timestamp;
+    let level = entry.level.label();
+
+    ListItem::new(Line::from(vec![
+        Span::styled(format!("[{timestamp}] "), Style::new().fg(theme.dim)),
+        Span::styled(format!("{level:<6} "), level_style(theme, entry.level)),
+        Span::styled(entry.message.as_str(), Style::new().fg(theme.text)),
+    ]))
+}
+
+fn level_style(theme: Theme, level: LogLevel) -> Style {
+    match level {
+        LogLevel::Error => Style::new().fg(theme.critical).add_modifier(Modifier::BOLD),
+        LogLevel::Warn => Style::new().fg(theme.warning),
+        LogLevel::Info => Style::new().fg(theme.accent),
+        LogLevel::Debug => Style::new().fg(theme.dim),
+    }
+}
+
+fn render_processes(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let processes = app.visible_processes();
+    let [status_area, table_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+
+    render_process_status(frame, status_area, app, theme, processes.len());
+
+    let sort = app.process_sort();
+    let cpu_header = if sort == ProcessSort::Cpu {
+        "CPU % ▼"
+    } else {
+        "CPU %"
+    };
+    let memory_header = if sort == ProcessSort::Memory {
+        "Mémoire (Mo) ▼"
+    } else {
+        "Mémoire (Mo)"
+    };
+
+    let header = Row::new(vec![
+        Cell::from("PID"),
+        Cell::from("Nom"),
+        Cell::from(cpu_header),
+        Cell::from(memory_header),
+        Cell::from("Statut"),
+    ])
+    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD))
+    .bottom_margin(1);
+
+    let rows = processes.iter().map(|process| {
+        Row::new(vec![
+            Cell::from(process.pid.to_string()),
+            Cell::from(process.name.clone()),
+            Cell::from(format!("{:.1}", process.cpu_usage)),
+            Cell::from(format_megabytes(process.memory)),
+            Cell::from(process.status),
+        ])
+    });
+
+    let widths = [
+        Constraint::Length(7),
+        Constraint::Min(12),
+        Constraint::Length(10),
+        Constraint::Length(14),
+        Constraint::Length(12),
+    ];
+
+    let highlight_style = if app.process_focus() == ProcessFocus::Table {
+        Style::new()
+            .fg(theme.selection_text)
+            .bg(theme.selection)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.text)
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Style::new().fg(theme.text))
+        .row_highlight_style(highlight_style)
+        .highlight_symbol(if app.process_focus() == ProcessFocus::Table {
+            "▶ "
+        } else {
+            "  "
+        });
+
+    let mut state = TableState::default();
+    state.select(Some(app.process_selection()));
+    frame.render_stateful_widget(table, table_area, &mut state);
+}
+
+fn render_process_status(frame: &mut Frame, area: Rect, app: &App, theme: Theme, count: usize) {
+    let filter = app.process_filter();
+    let text = if app.search_active() {
+        format!("/ Recherche : {filter}_")
+    } else if filter.is_empty() {
+        let sort = match app.process_sort() {
+            ProcessSort::Cpu => "CPU",
+            ProcessSort::Memory => "Mémoire",
+        };
+        format!("{count} processus — tri {sort} ▼ — c/m trier  / rechercher  x terminer")
+    } else {
+        format!("Filtre : « {filter} » — {count} résultat(s) — / puis Échap pour effacer")
+    };
+
+    let style = if app.search_active() {
+        Style::new().fg(theme.warning).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.dim)
+    };
+
+    frame.render_widget(Paragraph::new(text).style(style), area);
+}
+
+fn render_settings(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let refresh_ms = app.refresh_ms();
+    let min = MIN_REFRESH_MS;
+    let max = MAX_REFRESH_MS;
+    let refreshes = app.refresh_count().to_string();
+    let theme_name = app.theme_kind().name();
+
+    let lines = vec![
+        info_line(
+            theme,
+            "Rafraîchissement",
+            &format!("{refresh_ms} ms"),
+            theme.warning,
+        ),
+        info_line(theme, "Minimum", &format!("{min} ms"), theme.dim),
+        info_line(theme, "Maximum", &format!("{max} ms"), theme.dim),
+        info_line(theme, "Mises à jour", &refreshes, theme.dim),
+        Line::from(""),
+        heading(theme, "Ajuster la vitesse"),
+        Line::from("+ : augmenter l'intervalle de 250 ms"),
+        Line::from("- : diminuer l'intervalle de 250 ms"),
+        Line::from(""),
+        heading(theme, "Apparence"),
+        info_line(theme, "Thème actif", theme_name, theme.accent),
+        theme_preview(theme),
+        Line::from("←/→ ou t : changer de thème (sauvegardé automatiquement)"),
+        Line::from(""),
+        Line::from("Les modifications sont appliquées immédiatement."),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::new().fg(theme.text))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn theme_preview(theme: Theme) -> Line<'static> {
+    let swatches = [
+        ("Bordures", theme.border_active),
+        ("Sélection", theme.selection),
+        ("Accent", theme.accent),
+        ("OK", theme.ok),
+        ("Attention", theme.warning),
+        ("Critique", theme.critical),
+    ];
+
+    let mut spans = vec![Span::styled("Palette  ", Style::new().fg(theme.dim))];
+    for (label, color) in swatches {
+        spans.push(Span::styled("██", Style::new().fg(color)));
+        spans.push(Span::raw(format!(" {label}  ")));
+    }
+
+    Line::from(spans)
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let key_style = Style::new()
+        .fg(theme.selection_text)
+        .bg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+
+    let mut spans = vec![
+        Span::styled(" ↑/↓ j/k ", key_style),
+        Span::raw("naviguer   "),
+    ];
+
+    match app.section() {
+        Section::Processes => {
+            if app.process_focus() == ProcessFocus::Table {
+                spans.extend([
+                    Span::styled(" Tab ", key_style),
+                    Span::raw("menu   "),
+                    Span::styled(" / ", key_style),
+                    Span::raw("rechercher   "),
+                    Span::styled(" c/m ", key_style),
+                    Span::raw("trier   "),
+                    Span::styled(" x ", key_style),
+                    Span::raw("terminer   "),
+                ]);
+            } else {
+                spans.extend([Span::styled(" Tab/→ ", key_style), Span::raw("tableau   ")]);
+            }
+        }
+        Section::Services => {
+            if app.services_focus() == ServicesFocus::Table {
+                spans.extend([
+                    Span::styled(" f ", key_style),
+                    Span::raw("échecs   "),
+                    Span::styled(" / ", key_style),
+                    Span::raw("rechercher   "),
+                    Span::styled(" r ", key_style),
+                    Span::raw("rafraîchir   "),
+                    Span::styled(" Tab ", key_style),
+                    Span::raw("menu   "),
+                ]);
+            } else {
+                spans.extend([Span::styled(" Tab/→ ", key_style), Span::raw("services   ")]);
+            }
+        }
+        Section::Ports => {
+            if app.ports_focus() == PortsFocus::Table {
+                spans.extend([
+                    Span::styled(" l ", key_style),
+                    Span::raw("écoute   "),
+                    Span::styled(" / ", key_style),
+                    Span::raw("rechercher   "),
+                    Span::styled(" r ", key_style),
+                    Span::raw("rafraîchir   "),
+                    Span::styled(" Tab ", key_style),
+                    Span::raw("menu   "),
+                ]);
+            } else {
+                spans.extend([Span::styled(" Tab/→ ", key_style), Span::raw("sockets   ")]);
+            }
+        }
+        Section::Logs => {
+            spans.extend([
+                Span::styled(" PgUp/PgDn ", key_style),
+                Span::raw("défiler   "),
+            ]);
+        }
+        Section::Settings => {
+            spans.extend([
+                Span::styled(" +/- ", key_style),
+                Span::raw("vitesse   "),
+                Span::styled(" ←/→ t ", key_style),
+                Span::raw("thème   "),
+            ]);
+        }
+        Section::Overview | Section::Performance | Section::Network => {}
+    }
+
+    spans.extend([
+        Span::styled(" t ", key_style),
+        Span::raw("thème   "),
+        Span::styled(" q/Échap ", key_style),
+        Span::raw("quitter"),
+    ]);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::new().fg(theme.text)),
+        area,
+    );
+}
+
+fn render_gauge(
+    frame: &mut Frame,
+    area: Rect,
+    theme: Theme,
+    title: &str,
+    ratio: f64,
+    label: String,
+    color: Color,
+) {
+    let gauge = Gauge::default()
+        .block(
+            Block::bordered()
+                .title(Line::from(format!(" {title} ")).style(Style::new().fg(theme.dim)))
+                .border_style(Style::new().fg(theme.border_inactive)),
+        )
+        .gauge_style(Style::new().fg(color))
+        .ratio(ratio)
+        .label(label);
+
+    frame.render_widget(gauge, area);
+}
+
+fn gauge_color(theme: Theme, ratio: f64) -> Color {
+    if ratio >= 0.85 {
+        theme.critical
+    } else if ratio >= 0.65 {
+        theme.warning
+    } else {
+        theme.ok
+    }
+}
+
+fn disk_gauge_color(theme: Theme, ratio: f64) -> Color {
+    if ratio > 0.90 {
+        theme.critical
+    } else if ratio >= 0.70 {
+        theme.warning
+    } else {
+        theme.ok
+    }
+}
+
+fn temperature_color(theme: Theme, level: ThermalLevel) -> Color {
+    match level {
+        ThermalLevel::Normal => theme.ok,
+        ThermalLevel::Warm => theme.warning,
+        ThermalLevel::Hot => theme.critical,
+    }
+}
+
+fn battery_color(theme: Theme, ratio: f64) -> Color {
+    if ratio < 0.20 {
+        theme.critical
+    } else if ratio < 0.50 {
+        theme.warning
+    } else {
+        theme.ok
+    }
+}
+
+fn info_line(theme: Theme, label: &str, value: &str, color: Color) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<18}"), Style::new().fg(theme.dim)),
+        Span::styled(
+            value.to_owned(),
+            Style::new().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
+fn heading(theme: Theme, text: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_owned(),
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn render_kill_popup(frame: &mut Frame, app: &App, theme: Theme) {
+    let Some(target) = app.pending_kill() else {
+        return;
+    };
+
+    let area = centered_rect(frame.area(), 60, 7);
+    frame.render_widget(Clear, area);
+
+    let pid = target.pid;
+    let name = target.name.as_str();
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("Terminer ", Style::new().fg(theme.text)),
+            Span::styled(
+                name.to_owned(),
+                Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" (PID {pid}) ?"), Style::new().fg(theme.text)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("y", Style::new().fg(theme.ok).add_modifier(Modifier::BOLD)),
+            Span::styled(" : confirmer    ", Style::new().fg(theme.text)),
+            Span::styled(
+                "n / Échap",
+                Style::new().fg(theme.critical).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" : annuler", Style::new().fg(theme.text)),
+        ]),
+    ];
+
+    let block = Block::bordered()
+        .title(
+            Line::from(" Confirmation ")
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(theme.warning))
+        .padding(Padding::horizontal(2));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::new().fg(theme.text))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::system::{
+        BatterySnapshot, BatteryState, DiskSnapshot, NetworkSnapshot, ProcessSnapshot,
+        ThermalSnapshot,
+    };
+    use crate::theme::ThemeKind;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn test_snapshot() -> SystemSnapshot {
+        SystemSnapshot {
+            os_name: "Linux".to_owned(),
+            os_version: "6.8".to_owned(),
+            kernel_version: "6.8.0-test".to_owned(),
+            host_name: "test-host".to_owned(),
+            cpu_brand: "Test CPU".to_owned(),
+            cpu_arch: "x86_64".to_owned(),
+            global_cpu_usage: 42.0,
+            core_usages: (0..16).map(|index| (index * 7 % 100) as f32).collect(),
+            memory_used: 8 * 1024 * 1024 * 1024,
+            memory_total: 32 * 1024 * 1024 * 1024,
+            uptime: 90_061,
+            processes: vec![
+                ProcessSnapshot {
+                    pid: 1,
+                    name: "systemd".to_owned(),
+                    cpu_usage: 0.5,
+                    memory: 12 * 1024 * 1024,
+                    status: "Sommeil",
+                },
+                ProcessSnapshot {
+                    pid: 42,
+                    name: "firefox".to_owned(),
+                    cpu_usage: 12.5,
+                    memory: 512 * 1024 * 1024,
+                    status: "En cours",
+                },
+            ],
+            networks: vec![
+                NetworkSnapshot {
+                    name: "eth0".to_owned(),
+                    download_rate: 2 * 1024 * 1024,
+                    upload_rate: 128 * 1024,
+                    total_received: 3 * 1024 * 1024 * 1024,
+                    total_transmitted: 512 * 1024 * 1024,
+                },
+                NetworkSnapshot {
+                    name: "wlan0".to_owned(),
+                    download_rate: 1024,
+                    upload_rate: 2048,
+                    total_received: 4 * 1024 * 1024,
+                    total_transmitted: 2 * 1024 * 1024,
+                },
+            ],
+            network_download_history: (0..60).map(|index| index * 1024).collect(),
+            network_upload_history: (0..60).map(|index| index * 512).collect(),
+            disks: vec![
+                DiskSnapshot {
+                    mount_point: "/".to_owned(),
+                    file_system: "ext4".to_owned(),
+                    used_space: 50 * 1024 * 1024 * 1024,
+                    available_space: 50 * 1024 * 1024 * 1024,
+                    total_space: 100 * 1024 * 1024 * 1024,
+                },
+                DiskSnapshot {
+                    mount_point: "/home".to_owned(),
+                    file_system: "btrfs".to_owned(),
+                    used_space: 950 * 1024 * 1024 * 1024,
+                    available_space: 50 * 1024 * 1024 * 1024,
+                    total_space: 1000 * 1024 * 1024 * 1024,
+                },
+            ],
+            thermal: vec![
+                ThermalSnapshot {
+                    label: "coretemp".to_owned(),
+                    temperature: Some(72.0),
+                    critical: Some(100.0),
+                },
+                ThermalSnapshot {
+                    label: "nvme".to_owned(),
+                    temperature: Some(48.0),
+                    critical: Some(85.0),
+                },
+                ThermalSnapshot {
+                    label: "acpitz".to_owned(),
+                    temperature: None,
+                    critical: None,
+                },
+            ],
+            battery: Some(BatterySnapshot {
+                charge_percent: 76.0,
+                state: BatteryState::Discharging,
+                power_watts: 12.3,
+                time_remaining: Some(std::time::Duration::from_secs(8_100)),
+            }),
+        }
+    }
+
+    fn render_section(width: u16, height: u16, selected: usize) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let app = App::new(1000, Section::ALL[selected], test_snapshot());
+
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("dashboard should render");
+    }
+
+    #[test]
+    fn renders_every_section_at_various_sizes() {
+        for selected in 0..Section::ALL.len() {
+            render_section(120, 40, selected);
+            render_section(80, 24, selected);
+            render_section(40, 12, selected);
+        }
+    }
+
+    #[test]
+    fn renders_every_theme() {
+        for kind in ThemeKind::ALL {
+            let backend = TestBackend::new(100, 30);
+            let mut terminal = Terminal::new(backend).expect("test backend");
+            let app = App::with_theme(1000, kind, Section::Settings, test_snapshot());
+
+            terminal
+                .draw(|frame| render(frame, &app))
+                .expect("themed dashboard should render");
+        }
+    }
+
+    #[test]
+    fn renders_services_tab_with_selected_journal() {
+        let mut app = App::new(1000, Section::Services, test_snapshot());
+        app.apply_services(vec![
+            ServiceUnit {
+                unit: "nginx.service".to_owned(),
+                load: "loaded".to_owned(),
+                active: "active".to_owned(),
+                sub: "running".to_owned(),
+                description: "Serveur web".to_owned(),
+            },
+            ServiceUnit {
+                unit: "broken.service".to_owned(),
+                load: "loaded".to_owned(),
+                active: "failed".to_owned(),
+                sub: "failed".to_owned(),
+                description: "Service en échec".to_owned(),
+            },
+        ]);
+        app.apply_services_journal("nginx.service", vec!["ligne de journal récente".to_owned()]);
+
+        for (width, height) in [(120, 40), (80, 24), (40, 12)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).expect("test backend");
+            terminal
+                .draw(|frame| render(frame, &app))
+                .expect("services tab should render");
+        }
+    }
+
+    #[test]
+    fn renders_ports_tab_with_listening_and_established_sockets() {
+        let mut app = App::new(1000, Section::Ports, test_snapshot());
+        app.apply_ports(vec![
+            SocketInfo {
+                protocol: "tcp".to_owned(),
+                state: "LISTEN".to_owned(),
+                local_addr: "0.0.0.0".to_owned(),
+                local_port: 22,
+                peer_addr: "0.0.0.0:*".to_owned(),
+                process_name: "sshd".to_owned(),
+                pid: Some(1234),
+            },
+            SocketInfo {
+                protocol: "tcp6".to_owned(),
+                state: "LISTEN".to_owned(),
+                local_addr: "[::]".to_owned(),
+                local_port: 11434,
+                peer_addr: "[::]:*".to_owned(),
+                process_name: "ollama".to_owned(),
+                pid: Some(999),
+            },
+            SocketInfo {
+                protocol: "tcp".to_owned(),
+                state: "ESTAB".to_owned(),
+                local_addr: "192.168.1.10".to_owned(),
+                local_port: 22,
+                peer_addr: "192.168.1.5:54321".to_owned(),
+                process_name: "sshd".to_owned(),
+                pid: Some(1234),
+            },
+        ]);
+
+        for (width, height) in [(120, 40), (80, 24), (40, 12)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).expect("test backend");
+            terminal
+                .draw(|frame| render(frame, &app))
+                .expect("ports tab should render");
+        }
+    }
+
+    #[test]
+    fn disk_gauge_colors_follow_fill_thresholds() {
+        let theme = ThemeKind::Default.theme();
+        assert_eq!(disk_gauge_color(theme, 0.0), theme.ok);
+        assert_eq!(disk_gauge_color(theme, 0.699), theme.ok);
+        assert_eq!(disk_gauge_color(theme, 0.70), theme.warning);
+        assert_eq!(disk_gauge_color(theme, 0.90), theme.warning);
+        assert_eq!(disk_gauge_color(theme, 0.901), theme.critical);
+    }
+}

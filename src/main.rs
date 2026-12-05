@@ -1,0 +1,125 @@
+mod alerts;
+mod app;
+mod cli;
+mod config;
+mod ports;
+mod services;
+mod system;
+mod theme;
+mod ui;
+
+use std::io;
+
+use app::App;
+use clap::Parser;
+use cli::Cli;
+use crossterm::event::{self, Event, KeyEventKind};
+use ratatui::DefaultTerminal;
+use system::SystemMonitor;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let (saved_config, config_status) = config::load();
+
+    let mut monitor = SystemMonitor::new()?;
+    let initial_section = cli.tab.section();
+    let refresh_ms = cli.refresh_ms.unwrap_or(saved_config.refresh_ms);
+    let mut app = App::with_theme(
+        refresh_ms,
+        saved_config.theme,
+        initial_section,
+        monitor.snapshot().clone(),
+    );
+    app.log_config_status(config_status);
+
+    let mut terminal = ratatui::init();
+    let result = run(&mut terminal, &mut monitor, app);
+    ratatui::restore();
+    result?;
+
+    Ok(())
+}
+
+fn run(
+    terminal: &mut DefaultTerminal,
+    monitor: &mut SystemMonitor,
+    mut app: App,
+) -> io::Result<()> {
+    loop {
+        if app.should_quit() {
+            break;
+        }
+
+        if app.take_config_dirty() {
+            persist_config(&mut app);
+        }
+
+        // `systemctl`/`journalctl` run here, never from the pure `App` state.
+        if app.take_services_refresh_request() {
+            match services::fetch_services() {
+                Ok(units) => app.apply_services(units),
+                Err(error) => app.record_services_error(&error),
+            }
+        }
+
+        if let Some(unit) = app.take_services_journal_request() {
+            match services::fetch_journal(&unit, services::JOURNAL_LINES) {
+                Ok(lines) => app.apply_services_journal(&unit, lines),
+                Err(error) => app.record_services_journal_error(&unit, &error),
+            }
+        }
+
+        if app.take_ports_refresh_request() {
+            match ports::fetch_sockets() {
+                Ok(sockets) => app.apply_ports(sockets),
+                Err(error) => app.record_ports_error(&error),
+            }
+        }
+
+        if app.alert_services_check_due() {
+            match services::fetch_services() {
+                Ok(units) => app.observe_alert_services(&units),
+                Err(_) => app.skip_alert_services_check(),
+            }
+        }
+
+        for message in app.take_alert_notifications() {
+            alerts::notify_desktop(&message);
+        }
+
+        if let Some(target) = app.take_kill_request() {
+            let result = monitor.terminate_process(target.pid);
+            app.record_kill_result(&target, result);
+
+            let snapshot = monitor.refresh();
+            app.apply_snapshot(snapshot);
+        }
+
+        if app.should_refresh() {
+            let snapshot = monitor.refresh();
+            app.apply_snapshot(snapshot);
+        }
+
+        terminal.draw(|frame| ui::render(frame, &app))?;
+
+        let timeout = app.time_until_refresh();
+        if event::poll(timeout)? {
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    app.handle_key(key.code);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn persist_config(app: &mut App) {
+    let preferences = app.config();
+    match config::save(&preferences) {
+        Ok(path) => app.record_config_saved(&path),
+        Err(error) => app.record_config_error(&error),
+    }
+}
