@@ -58,7 +58,7 @@ fn clamp_percent(value: f32, fallback: f32) -> f32 {
 }
 
 /// User preferences persisted in `~/.config/mon_app/config.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeKind,
