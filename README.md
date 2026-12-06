@@ -25,9 +25,25 @@ Léger (~1 Mo), réactif et pensé pour le quotidien, il regroupe la supervision
 
 ### Option 1 : Paquet `.deb` (LMDE 7 / Debian / Ubuntu / Linux Mint)
 
-Téléchargez ou générez le paquet `.deb` puis installez-le avec `apt` :
+#### Depuis les Releases GitHub (sans compiler)
+Téléchargez le fichier `lmdemon_0.1.0-1_amd64.deb` depuis la page [Releases](https://github.com), puis installez-le :
 
 ```bash
+sudo apt install ./lmdemon_0.1.0-1_amd64.deb
+```
+
+#### En générant le paquet `.deb` depuis les sources
+Prérequis : chaîne d'outils Rust (`rustc` et `cargo`).
+
+```bash
+git clone https://github.com
+cd lmdemon
+
+# 1. Installer cargo-deb (une seule fois) et construire le paquet .deb
+cargo install cargo-deb
+cargo deb
+
+# 2. Installer le paquet généré
 sudo apt install ./target/debian/lmdemon_0.1.0-1_amd64.deb
 ```
 
@@ -36,20 +52,12 @@ Le paquet installe automatiquement :
 - L'icône vectorielle dans `/usr/share/icons/hicolor/scalable/apps/lmdemon.svg`
 - Le lanceur d'application dans `/usr/share/applications/lmdemon.desktop`
 
-### Option 2 : Compilation depuis les sources (Cargo)
-
-Prérequis : chaîne d'outils Rust (`rustc` et `cargo` en édition 2021+).
+### Option 2 : Installation directe via Cargo
 
 ```bash
-git clone <url-de-votre-depot>
+git clone https://github.com
 cd lmdemon
-
-# Installation directe dans ~/.cargo/bin
 cargo install --path .
-
-# Ou génération du paquet Debian (.deb)
-cargo install cargo-deb
-cargo deb
 ```
 
 ---
