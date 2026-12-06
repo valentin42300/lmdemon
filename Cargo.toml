@@ -17,7 +17,7 @@ toml = "1.2.3"
 
 
 [package.metadata.deb]
-maintainer = "Valentin <valentin@localhost>"
+maintainer = "Valentin <valy.marin27@gmail.com>"
 copyright = "2026, Valentin"
 license-file = ["LICENSE", "0"]
 extended-description = "Tableau de bord de monitoring système TUI en temps réel pour Linux."
