@@ -1,23 +1,26 @@
+use std::collections::VecDeque;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
+    symbols::Marker,
     text::{Line, Span},
     widgets::{
-        Block, Cell, Clear, Gauge, List, ListItem, ListState, Padding, Paragraph, Row, Sparkline,
-        Table, TableState, Wrap,
+        Axis, Block, Cell, Chart, Clear, Dataset, Gauge, GraphType, List, ListItem, ListState,
+        Padding, Paragraph, Row, Table, TableState, Wrap,
     },
 };
 
 use crate::app::{
-    App, LogEntry, LogLevel, MAX_REFRESH_MS, MIN_REFRESH_MS, PortsFocus, ProcessFocus, ProcessSort,
-    Section, ServicesFocus,
+    App, HISTORY_LEN, LogEntry, LogLevel, MAX_REFRESH_MS, MIN_REFRESH_MS, PortsFocus, ProcessFocus,
+    ProcessSort, Section, ServicesFocus,
 };
 use crate::ports::{AddressScope, SocketInfo};
 use crate::services::ServiceUnit;
 use crate::system::{
-    SystemSnapshot, ThermalLevel, cpu_ratio, format_megabytes, format_rate, format_remaining_time,
-    format_size, format_temperature, format_uptime,
+    NETWORK_HISTORY_LEN, SystemSnapshot, ThermalLevel, cpu_ratio, format_megabytes, format_rate,
+    format_remaining_time, format_size, format_temperature, format_uptime,
 };
 use crate::theme::Theme;
 
@@ -297,7 +300,7 @@ fn render_performance(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let system = app.system();
     let [ram_area, history_area, sensors_area] = Layout::vertical([
         Constraint::Length(3),
-        Constraint::Length(6),
+        Constraint::Length(10),
         Constraint::Min(0),
     ])
     .areas(area);
@@ -387,48 +390,120 @@ fn render_thermal(frame: &mut Frame, area: Rect, system: &SystemSnapshot, theme:
     frame.render_widget(table, inner);
 }
 
+/// X coordinate of the newest sample: histories hold 60 samples, so the
+/// present sits at the right edge of the chart.
+const CHART_LAST_X: f64 = HISTORY_LEN as f64 - 1.0;
+
+/// Maps history samples to chart coordinates, oldest on the left. Short
+/// histories (warm-up) are right-aligned so the present stays at 59.0.
+fn history_series(history: &VecDeque<f32>) -> Vec<(f64, f64)> {
+    let offset = HISTORY_LEN.saturating_sub(history.len());
+    history
+        .iter()
+        .enumerate()
+        .map(|(index, value)| ((index + offset) as f64, f64::from(*value)))
+        .collect()
+}
+
+/// Same as [`history_series`], skipping missing samples without shifting the
+/// X coordinates of the remaining ones.
+fn optional_history_series(history: &VecDeque<Option<f32>>) -> Vec<(f64, f64)> {
+    let offset = HISTORY_LEN.saturating_sub(history.len());
+    history
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            value.map(|sample| ((index + offset) as f64, f64::from(sample)))
+        })
+        .collect()
+}
+
+fn rate_series(history: &VecDeque<u64>) -> Vec<(f64, f64)> {
+    let offset = NETWORK_HISTORY_LEN.saturating_sub(history.len());
+    history
+        .iter()
+        .enumerate()
+        .map(|(index, value)| ((index + offset) as f64, *value as f64))
+        .collect()
+}
+
+/// Upper Y bound for the RX/TX chart: the observed peak, at least 1 Kio/s so
+/// the chart keeps a sane scale when the link is idle.
+fn network_y_max(download: &VecDeque<u64>, upload: &VecDeque<u64>) -> f64 {
+    let peak = download
+        .iter()
+        .chain(upload.iter())
+        .copied()
+        .max()
+        .unwrap_or(0) as f64;
+    peak.max(1024.0)
+}
+
 fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let [cpu_area, ram_area] =
-        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
+    if area.height < 4 || area.width < 16 {
+        return;
+    }
 
-    let cpu_data: Vec<u64> = app
-        .cpu_history()
-        .iter()
-        .map(|value| value.round() as u64)
-        .collect();
-    let ram_data: Vec<u64> = app
-        .ram_history()
-        .iter()
-        .map(|value| value.round() as u64)
-        .collect();
+    let system = app.system();
+    let cpu_points = history_series(app.cpu_history());
+    let ram_points = history_series(app.ram_history());
+    let temp_points = optional_history_series(app.temp_history());
 
-    let cpu = Sparkline::default()
+    let cpu = system.global_cpu_usage;
+    let ram = (system.memory_ratio() * 100.0) as f32;
+    let temp_label = match system.max_temperature() {
+        Some(temp) if temp.is_finite() => format!("Temp {temp:.0}°C"),
+        _ => "Temp N/D".to_owned(),
+    };
+
+    let mut datasets = vec![
+        Dataset::default()
+            .name("CPU")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::new().fg(theme.accent))
+            .data(&cpu_points),
+        Dataset::default()
+            .name("RAM")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::new().fg(theme.ok))
+            .data(&ram_points),
+    ];
+    if !temp_points.is_empty() {
+        datasets.push(
+            Dataset::default()
+                .name("Temp")
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::new().fg(theme.critical))
+                .data(&temp_points),
+        );
+    }
+
+    let legend = format!("CPU {cpu:.1}% | RAM {ram:.1}% | {temp_label}");
+    let chart = Chart::new(datasets)
         .block(
             Block::bordered()
                 .title(
-                    Line::from(" CPU — 60 mesures ")
+                    Line::from(" Historique — 60 mesures ")
                         .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
                 )
+                .title_bottom(Line::from(legend).style(Style::new().fg(theme.dim)))
                 .border_style(Style::new().fg(theme.border_inactive)),
         )
-        .data(cpu_data)
-        .max(100)
-        .style(Style::new().fg(theme.ok));
-    frame.render_widget(cpu, cpu_area);
-
-    let ram = Sparkline::default()
-        .block(
-            Block::bordered()
-                .title(
-                    Line::from(" RAM — 60 mesures ")
-                        .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                )
-                .border_style(Style::new().fg(theme.border_inactive)),
+        .x_axis(
+            Axis::default()
+                .bounds([0.0, CHART_LAST_X])
+                .labels(["-60s", "Maintenant"]),
         )
-        .data(ram_data)
-        .max(100)
-        .style(Style::new().fg(theme.accent));
-    frame.render_widget(ram, ram_area);
+        .y_axis(
+            Axis::default()
+                .bounds([0.0, 100.0])
+                .labels(["0%", "50%", "100%"]),
+        )
+        .legend_position(None);
+    frame.render_widget(chart, area);
 }
 
 fn render_cpu_cores(frame: &mut Frame, area: Rect, system: &SystemSnapshot, theme: Theme) {
@@ -495,49 +570,9 @@ fn render_networks(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 
     let system = app.system();
     let [history_area, table_area] =
-        Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).areas(area);
+        Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area);
 
-    let download_data: Vec<u64> = system.network_download_history.iter().copied().collect();
-    let upload_data: Vec<u64> = system.network_upload_history.iter().copied().collect();
-    let download_max = download_data.iter().copied().max().unwrap_or(0).max(1);
-    let upload_max = upload_data.iter().copied().max().unwrap_or(0).max(1);
-    let current_download = download_data.last().copied().unwrap_or(0);
-    let current_upload = upload_data.last().copied().unwrap_or(0);
-
-    let [download_area, upload_area] =
-        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .areas(history_area);
-
-    let download = Sparkline::default()
-        .block(
-            Block::bordered()
-                .title(
-                    Line::from(format!(
-                        " ↓ {} — 60 mesures ",
-                        format_rate(current_download)
-                    ))
-                    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                )
-                .border_style(Style::new().fg(theme.border_inactive)),
-        )
-        .data(download_data)
-        .max(download_max)
-        .style(Style::new().fg(theme.accent));
-    frame.render_widget(download, download_area);
-
-    let upload = Sparkline::default()
-        .block(
-            Block::bordered()
-                .title(
-                    Line::from(format!(" ↑ {} — 60 mesures ", format_rate(current_upload)))
-                        .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                )
-                .border_style(Style::new().fg(theme.border_inactive)),
-        )
-        .data(upload_data)
-        .max(upload_max)
-        .style(Style::new().fg(theme.ok));
-    frame.render_widget(upload, upload_area);
+    render_throughput_chart(frame, history_area, app, theme);
 
     if table_area.height == 0 {
         return;
@@ -584,6 +619,66 @@ fn render_networks(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         .column_spacing(1)
         .style(Style::new().fg(theme.text));
     frame.render_widget(table, table_area);
+}
+
+fn render_throughput_chart(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height < 4 || area.width < 16 {
+        return;
+    }
+
+    let system = app.system();
+    let download_points = rate_series(&system.network_download_history);
+    let upload_points = rate_series(&system.network_upload_history);
+    let y_max = network_y_max(
+        &system.network_download_history,
+        &system.network_upload_history,
+    );
+
+    let current_download = system.network_download_history.back().copied().unwrap_or(0);
+    let current_upload = system.network_upload_history.back().copied().unwrap_or(0);
+
+    let datasets = vec![
+        Dataset::default()
+            .name("RX")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::new().fg(theme.accent))
+            .data(&download_points),
+        Dataset::default()
+            .name("TX")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::new().fg(theme.ok))
+            .data(&upload_points),
+    ];
+
+    let legend = format!(
+        "↓ {} | ↑ {}",
+        format_rate(current_download),
+        format_rate(current_upload)
+    );
+    let chart = Chart::new(datasets)
+        .block(
+            Block::bordered()
+                .title(
+                    Line::from(" Débits réseau — 60 mesures ")
+                        .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                )
+                .title_bottom(Line::from(legend).style(Style::new().fg(theme.dim)))
+                .border_style(Style::new().fg(theme.border_inactive)),
+        )
+        .x_axis(
+            Axis::default()
+                .bounds([0.0, CHART_LAST_X])
+                .labels(["-60s", "Maintenant"]),
+        )
+        .y_axis(Axis::default().bounds([0.0, y_max]).labels([
+            format_rate(0),
+            format_rate((y_max / 2.0).round() as u64),
+            format_rate(y_max.round() as u64),
+        ]))
+        .legend_position(None);
+    frame.render_widget(chart, area);
 }
 
 fn render_disks(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
@@ -1600,6 +1695,7 @@ mod tests {
     use crate::theme::ThemeKind;
     use crossterm::event::KeyCode;
     use ratatui::{Terminal, backend::TestBackend};
+    use std::collections::VecDeque;
 
     fn test_snapshot() -> SystemSnapshot {
         SystemSnapshot {
@@ -1808,6 +1904,91 @@ mod tests {
         assert_eq!(disk_gauge_color(theme, 0.70), theme.warning);
         assert_eq!(disk_gauge_color(theme, 0.90), theme.warning);
         assert_eq!(disk_gauge_color(theme, 0.901), theme.critical);
+    }
+
+    #[test]
+    fn history_series_spans_zero_to_fifty_nine() {
+        let history: VecDeque<f32> = (0..60).map(|index| index as f32).collect();
+        let points = history_series(&history);
+
+        assert_eq!(points.len(), 60);
+        assert_eq!(points.first(), Some(&(0.0, 0.0)));
+        assert_eq!(points.last(), Some(&(59.0, 59.0)));
+    }
+
+    #[test]
+    fn short_histories_are_right_aligned_on_fifty_nine() {
+        let history: VecDeque<f32> = vec![10.0, 20.0].into_iter().collect();
+        assert_eq!(history_series(&history), vec![(58.0, 10.0), (59.0, 20.0)]);
+        assert!(history_series(&VecDeque::new()).is_empty());
+    }
+
+    #[test]
+    fn optional_series_skips_missing_samples_without_shifting_x() {
+        let history: VecDeque<Option<f32>> = vec![None, Some(50.0), None, Some(70.0)]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            optional_history_series(&history),
+            vec![(57.0, 50.0), (59.0, 70.0)]
+        );
+    }
+
+    #[test]
+    fn rate_series_maps_bytes_to_coordinates() {
+        let history: VecDeque<u64> = vec![0, 1024, 2048].into_iter().collect();
+        assert_eq!(
+            rate_series(&history),
+            vec![(57.0, 0.0), (58.0, 1024.0), (59.0, 2048.0)]
+        );
+    }
+
+    #[test]
+    fn network_y_max_uses_peak_with_idle_floor() {
+        let empty: VecDeque<u64> = VecDeque::new();
+        assert_eq!(network_y_max(&empty, &empty), 1024.0);
+
+        let idle: VecDeque<u64> = vec![100, 200].into_iter().collect();
+        assert_eq!(network_y_max(&idle, &empty), 1024.0);
+
+        let busy: VecDeque<u64> = vec![3000, 1500].into_iter().collect();
+        let other: VecDeque<u64> = vec![500].into_iter().collect();
+        assert_eq!(network_y_max(&busy, &other), 3000.0);
+        assert_eq!(network_y_max(&other, &busy), 3000.0);
+    }
+
+    #[test]
+    fn performance_chart_shows_live_legend_values() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let app = App::new(1000, Section::Performance, test_snapshot());
+
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("performance tab should render");
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("-60s"));
+        assert!(text.contains("Maintenant"));
+        assert!(text.contains("CPU 42.0%"));
+        assert!(text.contains("RAM 25.0%"));
+        assert!(text.contains("Temp 72"));
+    }
+
+    #[test]
+    fn network_chart_shows_throughput_legend() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let app = App::new(1000, Section::Network, test_snapshot());
+
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("network tab should render");
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("-60s"));
+        assert!(text.contains("Ko/s"));
+        assert!(text.contains("59.0 Ko/s"));
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {

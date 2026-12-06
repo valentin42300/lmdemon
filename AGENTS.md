@@ -12,7 +12,7 @@ No library target, CI, or build script.
 - `src/services.rs` — `systemctl list-units` JSON parsing, service filtering/summary, `journalctl` preview, command execution.
 - `src/ports.rs` — `ss -tunapH` parsing, socket filtering/sorting/summary, address scope classification, command execution.
 - `src/app.rs` — navigation, timer, logs, process sort/filter/selection, services selection/filter/search, ports selection/filter/search, history, kill confirmation (TTY-free).
-- `src/ui.rs` — layout/rendering, process table, services table + journal preview, ports table + summary, network/disk split, hardware/energy block, thermal table, sparklines, popup; smoke-tested via `TestBackend`.
+- `src/ui.rs` — layout/rendering, process table, services table + journal preview, ports table + summary, network/disk split, hardware/energy block, thermal table, Braille history/throughput charts, popups; smoke-tested via `TestBackend`.
 
 ## Commands
 

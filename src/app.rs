@@ -135,6 +135,7 @@ pub struct App {
     system: SystemSnapshot,
     cpu_history: VecDeque<f32>,
     ram_history: VecDeque<f32>,
+    temp_history: VecDeque<Option<f32>>,
     process_focus: ProcessFocus,
     process_sort: ProcessSort,
     process_filter: String,
@@ -212,6 +213,7 @@ impl App {
             system,
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
             ram_history: VecDeque::with_capacity(HISTORY_LEN),
+            temp_history: VecDeque::with_capacity(HISTORY_LEN),
             process_focus: ProcessFocus::Sidebar,
             process_sort: ProcessSort::Cpu,
             process_filter: String::new(),
@@ -266,6 +268,8 @@ impl App {
         push_history(&mut app.cpu_history, initial_cpu);
         let initial_ram = (app.system().memory_ratio() * 100.0) as f32;
         push_history(&mut app.ram_history, initial_ram);
+        let initial_temp = app.system().max_temperature();
+        push_optional_history(&mut app.temp_history, initial_temp);
 
         app.push_log(LogLevel::Info, "Démarrage de l'application");
         app.push_log(
@@ -357,6 +361,10 @@ impl App {
 
     pub fn ram_history(&self) -> &VecDeque<f32> {
         &self.ram_history
+    }
+
+    pub fn temp_history(&self) -> &VecDeque<Option<f32>> {
+        &self.temp_history
     }
 
     pub const fn process_focus(&self) -> ProcessFocus {
@@ -960,6 +968,8 @@ impl App {
         push_history(&mut self.cpu_history, self.system.global_cpu_usage);
         let ram_percentage = (self.system.memory_ratio() * 100.0) as f32;
         push_history(&mut self.ram_history, ram_percentage);
+        let max_temperature = self.system.max_temperature();
+        push_optional_history(&mut self.temp_history, max_temperature);
 
         let process_count = self.visible_processes().len();
         self.process_selection = self.process_selection.min(process_count.saturating_sub(1));
@@ -1514,6 +1524,13 @@ fn push_history(history: &mut VecDeque<f32>, value: f32) {
     history.push_back(value);
 }
 
+fn push_optional_history(history: &mut VecDeque<Option<f32>>, value: Option<f32>) {
+    if history.len() >= HISTORY_LEN {
+        history.pop_front();
+    }
+    history.push_back(value);
+}
+
 fn timestamp() -> String {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1737,6 +1754,19 @@ mod tests {
         let request = app.take_kill_request().expect("a kill should be queued");
         assert_eq!(request.name, "beta");
         assert_eq!(request.pid, 20);
+    }
+
+    #[test]
+    fn temperature_history_tracks_maxima_and_stays_bounded() {
+        let mut app = test_app(Section::Performance);
+        assert_eq!(app.temp_history().len(), 1);
+
+        for _ in 0..100 {
+            app.apply_snapshot(SystemSnapshot::default());
+        }
+
+        assert_eq!(app.temp_history().len(), HISTORY_LEN);
+        assert!(app.temp_history().iter().all(|value| value.is_none()));
     }
 
     #[test]
