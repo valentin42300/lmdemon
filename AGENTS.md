@@ -65,7 +65,9 @@ Toolchain: edition 2024 needs Rust >= 1.85 (local toolchain is 1.100).
 - `--refresh-ms` is now `Option<u64>`: CLI value wins, otherwise the persisted
   `refresh_ms` (clamped 250–5000) is used.
 - Global `t` cycles themes except in search mode or the kill popup; Settings
-  also accepts `←`/`→`.
+  also accepts `←`/`→`. In Settings `a` toggles alerts, `n` toggles desktop
+  notifications and `T` sends a test notification; all three mark `config_dirty`
+  so `main` persists `config.toml`.
 - Services are fetched on demand, never during `SystemMonitor::refresh`:
   `App` only raises flags, and `main` runs `services::fetch_services` /
   `fetch_journal` between draws. Entering the tab auto-focuses the table;

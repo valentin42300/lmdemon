@@ -1173,6 +1173,18 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let refreshes = app.refresh_count().to_string();
     let theme_name = app.theme_kind().name();
 
+    let alerts = app.alert_thresholds();
+    let (alerts_state, alerts_color) = if alerts.enabled {
+        ("activées", theme.ok)
+    } else {
+        ("désactivées", theme.dim)
+    };
+    let (desktop_state, desktop_color) = if alerts.desktop_notifications {
+        ("activées", theme.ok)
+    } else {
+        ("désactivées", theme.dim)
+    };
+
     let lines = vec![
         info_line(
             theme,
@@ -1187,6 +1199,43 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         heading(theme, "Ajuster la vitesse"),
         Line::from("+ : augmenter l'intervalle de 250 ms"),
         Line::from("- : diminuer l'intervalle de 250 ms"),
+        Line::from(""),
+        heading(theme, "Alertes"),
+        info_line(theme, "Alertes", alerts_state, alerts_color),
+        info_line(
+            theme,
+            "Seuil CPU",
+            &format!("{:.0} %", alerts.cpu_percent),
+            theme.warning,
+        ),
+        info_line(
+            theme,
+            "Seuil RAM",
+            &format!("{:.0} %", alerts.ram_percent),
+            theme.warning,
+        ),
+        info_line(
+            theme,
+            "Seuil température",
+            &format!("{:.0} °C", alerts.temp_celsius),
+            theme.warning,
+        ),
+        info_line(
+            theme,
+            "Batterie faible",
+            &format!("{:.0} %", alerts.battery_low_percent),
+            theme.warning,
+        ),
+        info_line(
+            theme,
+            "Répétition",
+            &format!("{} s", alerts.cooldown_secs),
+            theme.dim,
+        ),
+        info_line(theme, "Notifications", desktop_state, desktop_color),
+        Line::from("a : activer/désactiver les alertes (sauvegardé)"),
+        Line::from("n : activer/désactiver les notifications (sauvegardé)"),
+        Line::from("T : envoyer une notification de test"),
         Line::from(""),
         heading(theme, "Apparence"),
         info_line(theme, "Thème actif", theme_name, theme.accent),
@@ -1295,6 +1344,10 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                 Span::raw("vitesse   "),
                 Span::styled(" ←/→ t ", key_style),
                 Span::raw("thème   "),
+                Span::styled(" a/n ", key_style),
+                Span::raw("alertes   "),
+                Span::styled(" T ", key_style),
+                Span::raw("test   "),
             ]);
         }
         Section::Overview | Section::Performance | Section::Network => {}
@@ -1574,7 +1627,13 @@ mod tests {
         for kind in ThemeKind::ALL {
             let backend = TestBackend::new(100, 30);
             let mut terminal = Terminal::new(backend).expect("test backend");
-            let app = App::with_theme(1000, kind, Section::Settings, test_snapshot());
+            let app = App::with_theme(
+                1000,
+                kind,
+                Section::Settings,
+                test_snapshot(),
+                crate::config::AlertThresholds::default(),
+            );
 
             terminal
                 .draw(|frame| render(frame, &app))
@@ -1662,5 +1721,66 @@ mod tests {
         assert_eq!(disk_gauge_color(theme, 0.70), theme.warning);
         assert_eq!(disk_gauge_color(theme, 0.90), theme.warning);
         assert_eq!(disk_gauge_color(theme, 0.901), theme.critical);
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn failed_service(unit: &str) -> ServiceUnit {
+        ServiceUnit {
+            unit: unit.to_owned(),
+            load: "loaded".to_owned(),
+            active: "failed".to_owned(),
+            sub: "failed".to_owned(),
+            description: format!("Service {unit} en échec"),
+        }
+    }
+
+    #[test]
+    fn settings_tab_shows_alert_thresholds_and_shortcuts() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let app = App::new(1000, Section::Settings, test_snapshot());
+
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("settings tab should render");
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Alertes"));
+        assert!(text.contains("Seuil CPU"));
+        assert!(text.contains("85 %"));
+        assert!(text.contains("Seuil RAM"));
+        assert!(text.contains("a : activer"));
+        assert!(text.contains("notification de test"));
+    }
+
+    #[test]
+    fn header_shows_active_alert_banner() {
+        let mut app = App::new(1000, Section::Overview, test_snapshot());
+        app.apply_services(vec![ServiceUnit {
+            unit: "ok.service".to_owned(),
+            load: "loaded".to_owned(),
+            active: "active".to_owned(),
+            sub: "running".to_owned(),
+            description: "Service sain".to_owned(),
+        }]);
+        app.apply_services(vec![failed_service("broken.service")]);
+        assert!(!app.active_alerts().is_empty());
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("overview should render with an active alert");
+
+        assert!(buffer_text(&terminal).contains("ALERTE"));
     }
 }

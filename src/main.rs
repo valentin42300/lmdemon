@@ -29,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         saved_config.theme,
         initial_section,
         monitor.snapshot().clone(),
+        saved_config.alerts,
     );
     app.log_config_status(config_status);
 

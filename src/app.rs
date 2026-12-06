@@ -172,7 +172,13 @@ pub struct App {
 impl App {
     #[cfg(test)]
     pub fn new(refresh_ms: u64, section: Section, system: SystemSnapshot) -> Self {
-        Self::with_theme(refresh_ms, ThemeKind::Default, section, system)
+        Self::with_theme(
+            refresh_ms,
+            ThemeKind::Default,
+            section,
+            system,
+            AlertThresholds::default(),
+        )
     }
 
     pub fn with_theme(
@@ -180,6 +186,7 @@ impl App {
         theme_kind: ThemeKind,
         section: Section,
         system: SystemSnapshot,
+        alert_thresholds: AlertThresholds,
     ) -> Self {
         let selected = Section::ALL
             .iter()
@@ -237,8 +244,8 @@ impl App {
                 PortsFocus::Sidebar
             },
             ports_refresh_requested: section == Section::Ports,
-            alert_thresholds: AlertThresholds::default(),
-            alerts: AlertManager::new(AlertThresholds::default()),
+            alert_thresholds,
+            alerts: AlertManager::new(alert_thresholds),
             pending_notifications: Vec::new(),
             last_alert_service_check: Instant::now()
                 .checked_sub(ALERT_SERVICE_CHECK_INTERVAL)
@@ -433,30 +440,16 @@ impl App {
         self.push_log(LogLevel::Info, format!("Thème : {}", theme.name()));
     }
 
-    /*
+    /// Thresholds currently driving the alert engine, shown in Settings.
     pub const fn alert_thresholds(&self) -> AlertThresholds {
         self.alert_thresholds
     }
-    */
 
     /// Alerts currently above their threshold, shown in the header banner.
     pub fn active_alerts(&self) -> &[Alert] {
         self.alerts.active()
     }
 
-    /// Applies thresholds loaded from `config.toml`.
-    /*
-        pub fn set_alert_thresholds(&mut self, thresholds: AlertThresholds) {
-            self.alert_thresholds = thresholds;
-            self.alerts.set_thresholds(thresholds);
-            if thresholds.enabled {
-                // Ask for an early service check so new failures are not missed.
-                self.last_alert_service_check = Instant::now()
-                    .checked_sub(ALERT_SERVICE_CHECK_INTERVAL)
-                    .unwrap_or_else(Instant::now);
-            }
-        }
-    */
     /// Desktop notifications queued by the alert engine, sent by `main`.
     pub fn take_alert_notifications(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_notifications)
@@ -1918,5 +1911,121 @@ mod tests {
 
         assert_eq!(app.refresh_ms(), 1250);
         assert!(app.take_config_dirty());
+    }
+
+    #[test]
+    fn with_theme_applies_persisted_alert_thresholds() {
+        let thresholds = AlertThresholds {
+            enabled: false,
+            cpu_percent: 50.0,
+            ..AlertThresholds::default()
+        };
+        let app = App::with_theme(
+            1000,
+            ThemeKind::Default,
+            Section::Overview,
+            SystemSnapshot::default(),
+            thresholds,
+        );
+
+        assert_eq!(app.alert_thresholds(), thresholds);
+        assert!(!app.alert_services_check_due());
+    }
+
+    #[test]
+    fn disabled_persisted_thresholds_suppress_service_alerts() {
+        let thresholds = AlertThresholds {
+            enabled: false,
+            ..AlertThresholds::default()
+        };
+        let mut app = App::with_theme(
+            1000,
+            ThemeKind::Default,
+            Section::Overview,
+            SystemSnapshot::default(),
+            thresholds,
+        );
+
+        app.apply_services(vec![service("ok.service", "active", "running")]);
+        app.apply_services(vec![
+            service("ok.service", "active", "running"),
+            service("broken.service", "failed", "failed"),
+        ]);
+
+        assert!(app.active_alerts().is_empty());
+        assert!(app.take_alert_notifications().is_empty());
+    }
+
+    #[test]
+    fn new_service_failure_is_logged_with_alert_tag() {
+        let mut app = App::new(1000, Section::Services, SystemSnapshot::default());
+        app.apply_services(vec![service("ok.service", "active", "running")]);
+        app.apply_services(vec![
+            service("ok.service", "active", "running"),
+            service("broken.service", "failed", "failed"),
+        ]);
+
+        assert!(!app.active_alerts().is_empty());
+        assert!(
+            app.logs
+                .iter()
+                .any(|entry| entry.message == "[ALERTE] Service broken.service en échec")
+        );
+        assert_eq!(
+            app.take_alert_notifications(),
+            vec!["Service broken.service en échec".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_toggles_alerts_and_marks_config_dirty() {
+        let mut app = test_app(Section::Settings);
+        assert!(!app.take_config_dirty());
+
+        app.handle_key(KeyCode::Char('a'));
+        assert!(!app.alert_thresholds().enabled);
+        assert!(app.take_config_dirty());
+
+        app.handle_key(KeyCode::Char('a'));
+        assert!(app.alert_thresholds().enabled);
+        assert!(app.take_config_dirty());
+    }
+
+    #[test]
+    fn n_toggles_desktop_notifications_and_marks_config_dirty() {
+        let mut app = test_app(Section::Settings);
+        assert!(app.alert_thresholds().desktop_notifications);
+
+        app.handle_key(KeyCode::Char('n'));
+        assert!(!app.alert_thresholds().desktop_notifications);
+        assert!(app.take_config_dirty());
+    }
+
+    #[test]
+    fn capital_t_queues_a_test_desktop_notification() {
+        let mut app = test_app(Section::Settings);
+        app.handle_key(KeyCode::Char('T'));
+
+        assert_eq!(
+            app.take_alert_notifications(),
+            vec!["Notification de test — mon_app".to_owned()]
+        );
+        assert!(
+            app.logs
+                .last()
+                .is_some_and(|entry| entry.message.contains("[ALERTE]"))
+        );
+    }
+
+    #[test]
+    fn alert_shortcuts_are_ignored_outside_settings() {
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Char('a'));
+        app.handle_key(KeyCode::Char('n'));
+        app.handle_key(KeyCode::Char('T'));
+
+        assert!(app.alert_thresholds().enabled);
+        assert!(app.alert_thresholds().desktop_notifications);
+        assert!(app.take_alert_notifications().is_empty());
     }
 }
