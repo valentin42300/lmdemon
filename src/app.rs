@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     alerts::{Alert, AlertManager, BatteryReading},
-    config::{AlertThresholds, AppConfig, ConfigStatus},
+    config::{AlertThresholds, AppConfig, ConfigStatus, DeckShortcut},
     containers::{ContainerInfo, ContainerSummary, RuntimeKind},
     ports::{SocketInfo, SocketSummary},
     server::{ServerInfo, ServerLog},
@@ -251,6 +251,7 @@ pub struct App {
     pending_notifications: Vec<String>,
     last_alert_service_check: Instant,
     server_token: Option<Uuid>,
+    deck_shortcuts: Vec<DeckShortcut>,
     server_info: Option<ServerInfo>,
     show_pairing: bool,
     show_help: bool,
@@ -359,6 +360,7 @@ impl App {
             alerts: AlertManager::new(alert_thresholds),
             pending_notifications: Vec::new(),
             server_token: None,
+            deck_shortcuts: Vec::new(),
             server_info: None,
             show_pairing: false,
             show_help: false,
@@ -524,6 +526,7 @@ impl App {
             refresh_ms: self.refresh_interval_ms,
             alerts: self.alert_thresholds,
             server_token: self.server_token,
+            deck_shortcuts: self.deck_shortcuts.clone(),
         }
     }
 
@@ -590,6 +593,11 @@ impl App {
     /// Persists the LAN token so the same pairing URL survives a restart.
     pub fn set_server_token(&mut self, token: Uuid) {
         self.server_token = Some(token);
+    }
+
+    /// Keeps the Control Deck shortcuts across configuration saves.
+    pub fn set_deck_shortcuts(&mut self, shortcuts: Vec<DeckShortcut>) {
+        self.deck_shortcuts = shortcuts;
     }
 
     pub fn set_server_info(&mut self, info: ServerInfo) {

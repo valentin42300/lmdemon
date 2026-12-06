@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     app.log_config_status(config_status);
     app.set_server_token(token);
+    app.set_deck_shortcuts(saved_config.deck_shortcuts.clone());
     if let Some(result) = token_save {
         match result {
             Ok(path) => app.record_config_saved(&path),
@@ -61,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut server_logs = None;
     if cli.serve || cli.headless {
         let (sender, receiver) = mpsc::channel();
-        match server::spawn(cli.port, token, saved_config.alerts, sender) {
+        match server::spawn(cli.port, token, &saved_config, sender) {
             Ok(info) => {
                 if cli.headless {
                     server::print_pairing(&info);

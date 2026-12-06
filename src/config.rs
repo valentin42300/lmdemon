@@ -13,6 +13,39 @@ pub const APP_DIR: &str = env!("CARGO_PKG_NAME");
 pub const CONFIG_FILE: &str = "config.toml";
 const DEFAULT_REFRESH_MS: u64 = 1_000;
 
+/// A user-declared shortcut exposed by the mobile Control Deck.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeckShortcut {
+    pub id: String,
+    pub label: String,
+    pub icon: String,
+    pub command: String,
+}
+
+/// Safe defaults for a standard Linux desktop.
+pub fn default_shortcuts() -> Vec<DeckShortcut> {
+    vec![
+        DeckShortcut {
+            id: "browser".to_owned(),
+            label: "Navigateur".to_owned(),
+            icon: "web".to_owned(),
+            command: "xdg-open https://".to_owned(),
+        },
+        DeckShortcut {
+            id: "files".to_owned(),
+            label: "Dossier personnel".to_owned(),
+            icon: "folder".to_owned(),
+            command: "xdg-open ~".to_owned(),
+        },
+        DeckShortcut {
+            id: "terminal".to_owned(),
+            label: "Terminal".to_owned(),
+            icon: "terminal".to_owned(),
+            command: "x-terminal-emulator".to_owned(),
+        },
+    ]
+}
+
 /// Thresholds and toggles for the real-time alert engine.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -60,7 +93,7 @@ fn clamp_percent(value: f32, fallback: f32) -> f32 {
 }
 
 /// User preferences persisted in `~/.config/lmdemon/config.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeKind,
@@ -70,6 +103,9 @@ pub struct AppConfig {
     /// Bearer/WebSocket token used by the optional LAN server.
     #[serde(default)]
     pub server_token: Option<Uuid>,
+    /// Shortcuts declared in `config.toml` and exposed to the Control Deck.
+    #[serde(default = "default_shortcuts")]
+    pub deck_shortcuts: Vec<DeckShortcut>,
 }
 
 impl Default for AppConfig {
@@ -79,6 +115,7 @@ impl Default for AppConfig {
             refresh_ms: DEFAULT_REFRESH_MS,
             alerts: AlertThresholds::default(),
             server_token: None,
+            deck_shortcuts: default_shortcuts(),
         }
     }
 }
@@ -197,6 +234,7 @@ mod tests {
         assert!((config.alerts.temp_celsius - 85.0).abs() < f32::EPSILON);
         assert!((config.alerts.battery_low_percent - 15.0).abs() < f32::EPSILON);
         assert_eq!(config.alerts.cooldown_secs, 300);
+        assert_eq!(config.deck_shortcuts, default_shortcuts());
     }
 
     #[test]
@@ -212,6 +250,7 @@ mod tests {
                 ..AlertThresholds::default()
             },
             server_token: None,
+            deck_shortcuts: default_shortcuts(),
         };
 
         let contents = to_toml(&config).expect("config should serialize");
@@ -219,9 +258,37 @@ mod tests {
         assert!(contents.contains("refresh_ms = 750"));
         assert!(contents.contains("[alerts]"));
         assert!(contents.contains("enabled = false"));
+        assert!(contents.contains("[[deck_shortcuts]]"));
+        assert!(contents.contains("command = \"xdg-open ~\""));
 
         let parsed = from_toml(&contents).expect("config should deserialize");
         assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn old_configs_without_deck_shortcuts_get_defaults() {
+        let parsed =
+            from_toml("theme = \"nord\"\nrefresh_ms = 750\n").expect("legacy config should parse");
+        assert_eq!(parsed.deck_shortcuts, default_shortcuts());
+        assert_eq!(parsed.server_token, None);
+    }
+
+    #[test]
+    fn custom_shortcuts_round_trip_through_toml() {
+        let shortcuts = vec![DeckShortcut {
+            id: "editor".to_owned(),
+            label: "Éditeur".to_owned(),
+            icon: "code".to_owned(),
+            command: "code ~/projets".to_owned(),
+        }];
+        let config = AppConfig {
+            deck_shortcuts: shortcuts.clone(),
+            ..AppConfig::default()
+        };
+
+        let contents = to_toml(&config).expect("config should serialize");
+        let parsed = from_toml(&contents).expect("config should deserialize");
+        assert_eq!(parsed.deck_shortcuts, shortcuts);
     }
 
     #[test]
@@ -230,6 +297,7 @@ mod tests {
         assert_eq!(parsed.theme, ThemeKind::Nord);
         assert_eq!(parsed.refresh_ms, DEFAULT_REFRESH_MS);
         assert_eq!(parsed.alerts, AlertThresholds::default());
+        assert_eq!(parsed.deck_shortcuts, default_shortcuts());
     }
 
     #[test]
