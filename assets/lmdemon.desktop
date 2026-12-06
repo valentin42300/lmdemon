@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=LMDemon
+Comment=Tableau de bord de monitoring système TUI en temps réel pour Linux
+Exec=lmdemon
+Icon=lmdemon
+Terminal=true
+Type=Application
+Categories=System;Monitor;

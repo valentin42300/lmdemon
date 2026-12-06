@@ -636,7 +636,7 @@ impl App {
     }
 
     fn test_desktop_notification(&mut self) {
-        let message = "Notification de test — mon_app".to_owned();
+        let message = "Notification de test — lmdemon".to_owned();
         self.pending_notifications.push(message);
         self.push_log(LogLevel::Info, "[ALERTE] Notification de test envoyée");
     }
@@ -2697,7 +2697,7 @@ mod tests {
 
         assert_eq!(
             app.take_alert_notifications(),
-            vec!["Notification de test — mon_app".to_owned()]
+            vec!["Notification de test — lmdemon".to_owned()]
         );
         assert!(
             app.logs

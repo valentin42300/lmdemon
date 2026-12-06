@@ -1,5 +1,5 @@
 [package]
-name = "mon_app"
+name = "lmdemon"
 version = "0.1.0"
 edition = "2024"
 
@@ -14,3 +14,17 @@ serde_json = "1.0.154"
 starship-battery = "0.12.0"
 sysinfo = "0.40.5"
 toml = "1.2.3"
+
+
+[package.metadata.deb]
+maintainer = "Valentin <valentin@localhost>"
+copyright = "2026, Valentin"
+license-file = ["LICENSE", "0"]
+extended-description = "Tableau de bord de monitoring système TUI en temps réel pour Linux."
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/lmdemon", "usr/bin/", "755"],
+    ["assets/icon.svg", "usr/share/icons/hicolor/scalable/apps/lmdemon.svg", "644"],
+    ["assets/lmdemon.desktop", "usr/share/applications/lmdemon.desktop", "644"],
+]

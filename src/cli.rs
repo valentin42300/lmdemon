@@ -4,7 +4,7 @@ use crate::app::{MAX_REFRESH_MS, MIN_REFRESH_MS, Section};
 
 #[derive(Debug, Clone, Parser)]
 #[command(
-    name = "mon_app",
+    name = "lmdemon",
     version,
     about = "Tableau de bord de monitoring système en temps réel"
 )]
@@ -56,14 +56,14 @@ mod tests {
 
     #[test]
     fn parses_defaults() {
-        let cli = Cli::try_parse_from(["mon_app"]).expect("defaults should parse");
+        let cli = Cli::try_parse_from(["lmdemon"]).expect("defaults should parse");
         assert_eq!(cli.refresh_ms, None);
         assert_eq!(cli.tab, Tab::Overview);
     }
 
     #[test]
     fn parses_explicit_options() {
-        let cli = Cli::try_parse_from(["mon_app", "--refresh-ms", "500", "--tab", "logs"])
+        let cli = Cli::try_parse_from(["lmdemon", "--refresh-ms", "500", "--tab", "logs"])
             .expect("options should parse");
         assert_eq!(cli.refresh_ms, Some(500));
         assert_eq!(cli.tab, Tab::Logs);
@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn parses_services_tab() {
-        let cli = Cli::try_parse_from(["mon_app", "--tab", "services"])
+        let cli = Cli::try_parse_from(["lmdemon", "--tab", "services"])
             .expect("services tab should parse");
         assert_eq!(cli.tab.section(), Section::Services);
     }
@@ -79,20 +79,20 @@ mod tests {
     #[test]
     fn parses_ports_tab() {
         let cli =
-            Cli::try_parse_from(["mon_app", "--tab", "ports"]).expect("ports tab should parse");
+            Cli::try_parse_from(["lmdemon", "--tab", "ports"]).expect("ports tab should parse");
         assert_eq!(cli.tab.section(), Section::Ports);
     }
 
     #[test]
     fn parses_containers_tab() {
-        let cli = Cli::try_parse_from(["mon_app", "--tab", "containers"])
+        let cli = Cli::try_parse_from(["lmdemon", "--tab", "containers"])
             .expect("containers tab should parse");
         assert_eq!(cli.tab.section(), Section::Containers);
     }
 
     #[test]
     fn rejects_out_of_range_refresh_interval() {
-        assert!(Cli::try_parse_from(["mon_app", "--refresh-ms", "100"]).is_err());
-        assert!(Cli::try_parse_from(["mon_app", "--refresh-ms", "9999"]).is_err());
+        assert!(Cli::try_parse_from(["lmdemon", "--refresh-ms", "100"]).is_err());
+        assert!(Cli::try_parse_from(["lmdemon", "--refresh-ms", "9999"]).is_err());
     }
 }

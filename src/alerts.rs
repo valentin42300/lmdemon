@@ -246,7 +246,7 @@ impl AlertManager {
 /// Sends a desktop notification, ignoring every D-Bus/notification-server error.
 pub fn notify_desktop(message: &str) {
     let _ = notify_rust::Notification::new()
-        .summary("mon_app — Alerte")
+        .summary("lmdemon — Alerte")
         .body(message)
         .icon("dialog-warning")
         .timeout(notify_rust::Timeout::Milliseconds(5_000))
