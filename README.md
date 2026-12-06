@@ -19,6 +19,10 @@ Léger (~1 Mo), réactif et pensé pour le quotidien, il regroupe la supervision
 - **Thèmes & Persistance** : 5 thèmes intégrés (*Default*, *Catppuccin Mocha*, *Nord*, *Dracula*, *Matrix*) commutables à la volée (`t`) et sauvegardés automatiquement dans `~/.config/lmdemon/config.toml`.
 - **Ergonomie complète** : aide contextuelle (`?`), mode plein écran Zen (`z`) et support complet de la souris (clic sur les onglets et défilement à la molette).
 
+
+![Aperçu de LMDemon](assets/screenshot.png)
+
+
 ---
 
 ## Installation
