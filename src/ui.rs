@@ -34,6 +34,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_body(frame, body, app, theme);
     render_footer(frame, footer, app, theme);
     render_kill_popup(frame, app, theme);
+    render_help_popup(frame, app, theme);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
@@ -80,8 +81,14 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     }
 
     let refresh_ms = app.refresh_ms();
+    // `[ZEN]` first: right-aligned text truncates its tail on narrow screens.
+    let refresh_text = if app.zen_mode() {
+        format!("[ZEN] Rafraîchissement : {refresh_ms} ms")
+    } else {
+        format!("Rafraîchissement : {refresh_ms} ms")
+    };
     frame.render_widget(
-        Paragraph::new(format!("Rafraîchissement : {refresh_ms} ms"))
+        Paragraph::new(refresh_text)
             .right_aligned()
             .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
         right,
@@ -89,9 +96,16 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 }
 
 fn render_body(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if app.zen_mode() {
+        app.record_sidebar_area(None);
+        render_main(frame, area, app, theme);
+        return;
+    }
+
     let [sidebar, main] =
         Layout::horizontal([Constraint::Percentage(25), Constraint::Percentage(75)]).areas(area);
 
+    app.record_sidebar_area(Some(sidebar));
     render_sidebar(frame, sidebar, app, theme);
     render_main(frame, main, app, theme);
 }
@@ -1491,6 +1505,78 @@ fn render_kill_popup(frame: &mut Frame, app: &App, theme: Theme) {
     );
 }
 
+fn render_help_popup(frame: &mut Frame, app: &App, theme: Theme) {
+    if !app.show_help() {
+        return;
+    }
+
+    let mut lines = vec![
+        heading(theme, "Raccourcis globaux"),
+        Line::from("↑/↓ ou j/k : naviguer"),
+        Line::from("Tab / ←/→ : focus tableau / menu"),
+        Line::from("t : changer de thème"),
+        Line::from("z : mode Zen"),
+        Line::from("souris : clic = onglet, molette = défiler"),
+        Line::from("? : aide"),
+        Line::from("q / Échap : quitter"),
+        Line::from(""),
+        heading(theme, app.section().title()),
+    ];
+    lines.extend(section_help_lines(app.section()));
+    lines.push(Line::from(""));
+    lines.push(Line::from("Échap / ? / q : fermer l'aide"));
+
+    let block = Block::bordered()
+        .title(
+            Line::from(" Aide ").style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(theme.border_active))
+        .padding(Padding::horizontal(2));
+
+    let height = lines.len().saturating_add(4) as u16;
+    let area = centered_rect(frame.area(), 56, height);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::new().fg(theme.text))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn section_help_lines(section: Section) -> Vec<Line<'static>> {
+    match section {
+        Section::Processes => vec![
+            Line::from("c : trier par CPU"),
+            Line::from("m : trier par mémoire"),
+            Line::from("x : terminer le processus"),
+            Line::from("/ : rechercher"),
+        ],
+        Section::Services => vec![
+            Line::from("f : échecs uniquement"),
+            Line::from("/ : rechercher"),
+            Line::from("r : rafraîchir"),
+        ],
+        Section::Ports => vec![
+            Line::from("l : écoute uniquement"),
+            Line::from("/ : rechercher"),
+            Line::from("r : rafraîchir"),
+        ],
+        Section::Logs => vec![Line::from("PgHaut/PgBas ou u/d : défiler")],
+        Section::Settings => vec![
+            Line::from("+ / - : vitesse de rafraîchissement"),
+            Line::from("←/→ : changer de thème"),
+            Line::from("a : activer/désactiver les alertes"),
+            Line::from("n : activer/désactiver les notifications"),
+            Line::from("T : envoyer une notification de test"),
+        ],
+        Section::Overview | Section::Performance | Section::Network => {
+            vec![Line::from("(aucun raccourci spécifique)")]
+        }
+    }
+}
+
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
@@ -1512,6 +1598,7 @@ mod tests {
         ThermalSnapshot,
     };
     use crate::theme::ThemeKind;
+    use crossterm::event::KeyCode;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn test_snapshot() -> SystemSnapshot {
@@ -1760,6 +1847,35 @@ mod tests {
         assert!(text.contains("Seuil RAM"));
         assert!(text.contains("a : activer"));
         assert!(text.contains("notification de test"));
+    }
+
+    #[test]
+    fn renders_help_popup_and_zen_mode() {
+        for section in [Section::Processes, Section::Settings] {
+            let mut app = App::new(1000, section, test_snapshot());
+            app.handle_key(KeyCode::Char('z'));
+            app.handle_key(KeyCode::Char('?'));
+            assert!(app.zen_mode());
+            assert!(app.show_help());
+
+            for (width, height) in [(120, 40), (80, 24), (40, 12)] {
+                let backend = TestBackend::new(width, height);
+                let mut terminal = Terminal::new(backend).expect("test backend");
+                terminal
+                    .draw(|frame| render(frame, &app))
+                    .expect("help popup should render");
+            }
+
+            let backend = TestBackend::new(120, 40);
+            let mut terminal = Terminal::new(backend).expect("test backend");
+            terminal
+                .draw(|frame| render(frame, &app))
+                .expect("help popup should render");
+            let text = buffer_text(&terminal);
+            assert!(text.contains("Aide"));
+            assert!(text.contains("[ZEN]"));
+            assert!(!text.contains("Navigation"));
+        }
     }
 
     #[test]

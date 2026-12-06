@@ -1,10 +1,12 @@
 use std::{
+    cell::Cell,
     collections::VecDeque,
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 use crate::{
     alerts::{Alert, AlertManager, BatteryReading},
@@ -19,6 +21,7 @@ pub const MIN_REFRESH_MS: u64 = 250;
 pub const MAX_REFRESH_MS: u64 = 5_000;
 pub const REFRESH_STEP_MS: u64 = 250;
 pub const LOG_SCROLL_PAGE: usize = 10;
+pub const MOUSE_SCROLL_STEP: usize = 3;
 pub const HISTORY_LEN: usize = 60;
 const MAX_LOG_ENTRIES: usize = 200;
 /// How often the alert engine looks for newly failed systemd services.
@@ -167,6 +170,10 @@ pub struct App {
     alerts: AlertManager,
     pending_notifications: Vec<String>,
     last_alert_service_check: Instant,
+    show_help: bool,
+    zen_mode: bool,
+    /// Sidebar geometry recorded by `ui` on every frame, for mouse hit-testing.
+    sidebar_area: Cell<Option<Rect>>,
 }
 
 impl App {
@@ -247,6 +254,9 @@ impl App {
             alert_thresholds,
             alerts: AlertManager::new(alert_thresholds),
             pending_notifications: Vec::new(),
+            show_help: false,
+            zen_mode: false,
+            sidebar_area: Cell::new(None),
             last_alert_service_check: Instant::now()
                 .checked_sub(ALERT_SERVICE_CHECK_INTERVAL)
                 .unwrap_or_else(Instant::now),
@@ -367,6 +377,19 @@ impl App {
 
     pub const fn search_active(&self) -> bool {
         self.search_active
+    }
+
+    pub const fn show_help(&self) -> bool {
+        self.show_help
+    }
+
+    pub const fn zen_mode(&self) -> bool {
+        self.zen_mode
+    }
+
+    /// Sidebar geometry recorded by `ui` on every frame (`None` in Zen mode).
+    pub(crate) fn record_sidebar_area(&self, area: Option<Rect>) {
+        self.sidebar_area.set(area);
     }
 
     pub fn pending_kill(&self) -> Option<&KillTarget> {
@@ -970,7 +993,120 @@ impl App {
         }
     }
 
+    fn toggle_help(&mut self) {
+        self.show_help = !self.show_help;
+    }
+
+    fn toggle_zen(&mut self) {
+        self.zen_mode = !self.zen_mode;
+        let label = if self.zen_mode {
+            "Mode Zen activé"
+        } else {
+            "Mode Zen désactivé"
+        };
+        self.push_log(LogLevel::Info, label);
+    }
+
+    fn handle_help_key(&mut self, key: KeyCode) {
+        // The help popup is modal: only these keys close it, nothing else acts.
+        if matches!(key, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
+            self.show_help = false;
+        }
+    }
+
+    /// Routes a crossterm mouse event to selection or scrolling.
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        if self.show_help {
+            return;
+        }
+
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.handle_mouse_click(event.column, event.row);
+            }
+            MouseEventKind::ScrollDown => self.handle_mouse_scroll(true, event.column, event.row),
+            MouseEventKind::ScrollUp => self.handle_mouse_scroll(false, event.column, event.row),
+            _ => {}
+        }
+    }
+
+    fn sidebar_hit(&self, column: u16, row: u16) -> bool {
+        self.sidebar_area.get().is_some_and(|area| {
+            column >= area.x
+                && column < area.x.saturating_add(area.width)
+                && row > area.y
+                && row < area.y.saturating_add(area.height)
+        })
+    }
+
+    fn handle_mouse_click(&mut self, column: u16, row: u16) {
+        let Some(area) = self.sidebar_area.get() else {
+            return;
+        };
+        if !self.sidebar_hit(column, row) {
+            return;
+        }
+
+        // One list row per section, right below the top border/title.
+        let index = usize::from(row - area.y - 1);
+        if index >= Section::ALL.len() || index == self.selected {
+            return;
+        }
+
+        self.selected = index;
+        self.log_section_change();
+        self.after_section_change();
+    }
+
+    fn handle_mouse_scroll(&mut self, down: bool, column: u16, row: u16) {
+        if self.sidebar_hit(column, row) {
+            if down {
+                self.select_next();
+            } else {
+                self.select_previous();
+            }
+            return;
+        }
+
+        match self.section() {
+            Section::Processes if self.process_focus == ProcessFocus::Table => {
+                if down {
+                    self.select_process_next();
+                } else {
+                    self.select_process_previous();
+                }
+            }
+            Section::Services if self.services_focus == ServicesFocus::Table => {
+                if down {
+                    self.select_service_next();
+                } else {
+                    self.select_service_previous();
+                }
+            }
+            Section::Ports if self.ports_focus == PortsFocus::Table => {
+                if down {
+                    self.select_port_next();
+                } else {
+                    self.select_port_previous();
+                }
+            }
+            Section::Logs => {
+                if down {
+                    self.scroll_logs_down(MOUSE_SCROLL_STEP);
+                } else {
+                    self.scroll_logs_up(MOUSE_SCROLL_STEP);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyCode) {
+        if self.show_help {
+            self.handle_help_key(key);
+            return;
+        }
+
         if self.pending_kill.is_some() {
             self.handle_kill_confirmation(key);
             return;
@@ -1076,6 +1212,8 @@ impl App {
             KeyCode::Char('T') if self.section() == Section::Settings => {
                 self.test_desktop_notification();
             }
+            KeyCode::Char('z') => self.toggle_zen(),
+            KeyCode::Char('?') => self.toggle_help(),
             KeyCode::Char('t') => self.next_theme(),
             KeyCode::Char('q') | KeyCode::Esc => self.quit_requested = true,
             _ => {}
@@ -1391,6 +1529,7 @@ fn timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
 
     fn test_app(section: Section) -> App {
         App::new(1000, section, SystemSnapshot::default())
@@ -2027,5 +2166,217 @@ mod tests {
         assert!(app.alert_thresholds().enabled);
         assert!(app.alert_thresholds().desktop_notifications);
         assert!(app.take_alert_notifications().is_empty());
+    }
+
+    #[test]
+    fn question_mark_toggles_help_popup() {
+        let mut app = test_app(Section::Overview);
+        assert!(!app.show_help());
+
+        app.handle_key(KeyCode::Char('?'));
+        assert!(app.show_help());
+
+        app.handle_key(KeyCode::Char('?'));
+        assert!(!app.show_help());
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn help_close_keys_do_not_quit() {
+        for key in [KeyCode::Esc, KeyCode::Char('?'), KeyCode::Char('q')] {
+            let mut app = test_app(Section::Processes);
+            app.handle_key(KeyCode::Char('?'));
+            assert!(app.show_help());
+
+            app.handle_key(key);
+            assert!(!app.show_help());
+            assert!(!app.should_quit());
+        }
+    }
+
+    #[test]
+    fn other_keys_are_swallowed_while_help_is_open() {
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Char('?'));
+
+        app.handle_key(KeyCode::Char('j'));
+        app.handle_key(KeyCode::Char('t'));
+        app.handle_key(KeyCode::Char('z'));
+
+        assert!(app.show_help());
+        assert_eq!(app.section(), Section::Overview);
+        assert_eq!(app.theme_kind(), ThemeKind::Default);
+        assert!(!app.zen_mode());
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn question_mark_in_search_types_into_filter() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Char('/'));
+        app.handle_key(KeyCode::Char('?'));
+
+        assert!(!app.show_help());
+        assert_eq!(app.process_filter(), "?");
+    }
+
+    #[test]
+    fn z_toggles_zen_mode() {
+        let mut app = test_app(Section::Overview);
+        assert!(!app.zen_mode());
+
+        app.handle_key(KeyCode::Char('z'));
+        assert!(app.zen_mode());
+
+        app.handle_key(KeyCode::Char('z'));
+        assert!(!app.zen_mode());
+    }
+
+    #[test]
+    fn z_is_ignored_in_search_mode_and_help_popup() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Char('/'));
+        app.handle_key(KeyCode::Char('z'));
+
+        assert!(!app.zen_mode());
+        assert_eq!(app.process_filter(), "z");
+
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Char('?'));
+        app.handle_key(KeyCode::Char('z'));
+
+        assert!(!app.zen_mode());
+        assert!(app.show_help());
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn click(column: u16, row: u16) -> MouseEvent {
+        mouse(MouseEventKind::Down(MouseButton::Left), column, row)
+    }
+
+    fn wheel_down(column: u16, row: u16) -> MouseEvent {
+        mouse(MouseEventKind::ScrollDown, column, row)
+    }
+
+    fn wheel_up(column: u16, row: u16) -> MouseEvent {
+        mouse(MouseEventKind::ScrollUp, column, row)
+    }
+
+    /// Sidebar from columns 0-30 starting at row 3, sections listed from row 4.
+    fn test_app_with_sidebar(section: Section) -> App {
+        let app = App::new(1000, section, SystemSnapshot::default());
+        app.record_sidebar_area(Some(Rect::new(0, 3, 30, 21)));
+        app
+    }
+
+    #[test]
+    fn left_click_in_sidebar_selects_the_clicked_section() {
+        let mut app = test_app_with_sidebar(Section::Overview);
+
+        // Fifth list row (Services), right below the top border.
+        app.handle_mouse(click(5, 8));
+
+        assert_eq!(app.section(), Section::Services);
+        assert_eq!(app.services_focus(), ServicesFocus::Table);
+    }
+
+    #[test]
+    fn clicks_outside_sidebar_or_on_current_section_change_nothing() {
+        let mut app = test_app_with_sidebar(Section::Overview);
+        let log_count = app.logs.len();
+
+        app.handle_mouse(click(50, 10));
+        app.handle_mouse(click(5, 3));
+        app.handle_mouse(click(5, 4));
+
+        assert_eq!(app.section(), Section::Overview);
+        assert_eq!(app.logs.len(), log_count);
+    }
+
+    #[test]
+    fn clicks_are_ignored_without_sidebar_or_with_help_open() {
+        let mut app = test_app(Section::Overview);
+        app.handle_mouse(click(5, 8));
+        assert_eq!(app.section(), Section::Overview);
+
+        let mut app = test_app_with_sidebar(Section::Overview);
+        app.handle_key(KeyCode::Char('?'));
+        app.handle_mouse(click(5, 8));
+        assert_eq!(app.section(), Section::Overview);
+        assert!(app.show_help());
+    }
+
+    #[test]
+    fn wheel_over_sidebar_navigates_sections() {
+        let mut app = test_app_with_sidebar(Section::Overview);
+
+        app.handle_mouse(wheel_down(5, 10));
+        assert_eq!(app.section(), Section::Performance);
+
+        app.handle_mouse(wheel_up(5, 10));
+        assert_eq!(app.section(), Section::Overview);
+    }
+
+    #[test]
+    fn wheel_scrolls_process_selection() {
+        let mut app = test_app_with_processes();
+        app.handle_key(KeyCode::Tab);
+
+        app.handle_mouse(wheel_down(60, 10));
+        assert_eq!(app.process_selection(), 1);
+
+        app.handle_mouse(wheel_up(60, 10));
+        assert_eq!(app.process_selection(), 0);
+    }
+
+    #[test]
+    fn wheel_in_sidebar_navigates_instead_of_scrolling_lists() {
+        let mut app = test_app_with_processes();
+        app.record_sidebar_area(Some(Rect::new(0, 3, 30, 21)));
+        app.handle_key(KeyCode::Tab);
+
+        app.handle_mouse(wheel_down(5, 10));
+
+        assert_eq!(app.section(), Section::Services);
+        assert_eq!(app.process_selection(), 0);
+    }
+
+    #[test]
+    fn wheel_scrolls_services_and_ports_selections() {
+        let mut app = test_app_with_services();
+        app.handle_mouse(wheel_down(60, 10));
+        assert_eq!(app.services_selection(), 1);
+        assert_eq!(
+            app.take_services_journal_request().as_deref(),
+            Some("broken.service")
+        );
+
+        let mut app = test_app_with_ports();
+        app.handle_mouse(wheel_down(60, 10));
+        assert_eq!(app.ports_selection(), 1);
+        app.handle_mouse(wheel_up(60, 10));
+        assert_eq!(app.ports_selection(), 0);
+    }
+
+    #[test]
+    fn wheel_scrolls_logs() {
+        let mut app = test_app(Section::Logs);
+        for index in 0..30 {
+            app.push_log(LogLevel::Info, format!("entrée {index}"));
+        }
+
+        app.handle_mouse(wheel_up(60, 10));
+        assert_eq!(app.log_scroll(), MOUSE_SCROLL_STEP);
+
+        app.handle_mouse(wheel_down(60, 10));
+        assert_eq!(app.log_scroll(), 0);
     }
 }

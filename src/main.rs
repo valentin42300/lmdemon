@@ -13,7 +13,8 @@ use std::io;
 use app::App;
 use clap::Parser;
 use cli::Cli;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::execute;
 use ratatui::DefaultTerminal;
 use system::SystemMonitor;
 
@@ -34,7 +35,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.log_config_status(config_status);
 
     let mut terminal = ratatui::init();
+
+    // Restaure la souris et le terminal même en cas de panique, pour ne jamais
+    // laisser le terminal rempli de caractères parasites à la fermeture.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        ratatui::restore();
+        default_hook(info);
+    }));
+
+    if let Err(error) = execute!(io::stdout(), EnableMouseCapture) {
+        ratatui::restore();
+        return Err(error.into());
+    }
+
     let result = run(&mut terminal, &mut monitor, app);
+    // Désactive la capture souris avant de restaurer le terminal, même si
+    // `run` a échoué.
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result?;
 
@@ -108,6 +127,9 @@ fn run(
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     app.handle_key(key.code);
+                }
+                Event::Mouse(mouse) => {
+                    app.handle_mouse(mouse);
                 }
                 _ => {}
             }

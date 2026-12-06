@@ -68,6 +68,11 @@ Toolchain: edition 2024 needs Rust >= 1.85 (local toolchain is 1.100).
   also accepts `←`/`→`. In Settings `a` toggles alerts, `n` toggles desktop
   notifications and `T` sends a test notification; all three mark `config_dirty`
   so `main` persists `config.toml`.
+- `?` opens a modal help popup (`Échap`/`?`/`q` closes it, other keys are
+  swallowed); `z` toggles Zen mode (main panel only, `[ZEN]` in the header).
+  Mouse capture is enabled in `main` and always disabled before
+  `ratatui::restore()` (panic hook included); left-click in the sidebar selects
+  the tab and the wheel scrolls the active list or navigates the menu.
 - Services are fetched on demand, never during `SystemMonitor::refresh`:
   `App` only raises flags, and `main` runs `services::fetch_services` /
   `fetch_journal` between draws. Entering the tab auto-focuses the table;
