@@ -2,6 +2,7 @@ mod alerts;
 mod app;
 mod cli;
 mod config;
+mod containers;
 mod ports;
 mod services;
 mod system;
@@ -94,6 +95,42 @@ fn run(
                 Ok(sockets) => app.apply_ports(sockets),
                 Err(error) => app.record_ports_error(&error),
             }
+        }
+
+        // `docker/podman ps`, `logs` and lifecycle actions run here, never
+        // from the pure `App` state.
+        if app.take_containers_refresh_request() {
+            match containers::fetch_containers() {
+                Ok((runtime, list)) => app.apply_containers(runtime, list),
+                Err(error) => app.record_containers_error(&error),
+            }
+        }
+
+        if let Some(id) = app.take_containers_logs_request()
+            && let Some(runtime) = app.containers_runtime()
+        {
+            match containers::fetch_logs(runtime, &id) {
+                Ok(lines) => app.apply_containers_logs(&id, lines),
+                Err(error) => app.record_containers_logs_error(&id, &error),
+            }
+        }
+
+        if let Some(action) = app.take_container_action_request() {
+            if let Some(runtime) = app.containers_runtime() {
+                let result = match action.kind {
+                    app::ContainerActionKind::Start => {
+                        containers::start_container(runtime, &action.target.id)
+                    }
+                    app::ContainerActionKind::Stop => {
+                        containers::stop_container(runtime, &action.target.id)
+                    }
+                    app::ContainerActionKind::Restart => {
+                        containers::restart_container(runtime, &action.target.id)
+                    }
+                };
+                app.record_container_action_result(&action, result);
+            }
+            app.request_containers_refresh();
         }
 
         if app.alert_services_check_due() {

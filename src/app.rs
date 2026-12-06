@@ -11,6 +11,7 @@ use ratatui::layout::Rect;
 use crate::{
     alerts::{Alert, AlertManager, BatteryReading},
     config::{AlertThresholds, AppConfig, ConfigStatus},
+    containers::{ContainerInfo, ContainerSummary, RuntimeKind},
     ports::{SocketInfo, SocketSummary},
     services::{ServiceSummary, ServiceUnit},
     system::{BatteryState, ProcessSnapshot, SystemSnapshot},
@@ -36,18 +37,20 @@ pub enum Section {
     Processes,
     Services,
     Ports,
+    Containers,
     Network,
     Settings,
 }
 
 impl Section {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Overview,
         Self::Performance,
         Self::Logs,
         Self::Processes,
         Self::Services,
         Self::Ports,
+        Self::Containers,
         Self::Network,
         Self::Settings,
     ];
@@ -60,6 +63,7 @@ impl Section {
             Self::Processes => "Processus",
             Self::Services => "Services",
             Self::Ports => "Ports & Connexions",
+            Self::Containers => "Conteneurs",
             Self::Network => "Réseau & Disques",
             Self::Settings => "Paramètres",
         }
@@ -116,6 +120,63 @@ pub enum PortsFocus {
     Table,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainersFocus {
+    Sidebar,
+    Table,
+}
+
+/// Lifecycle action applied to a container, executed by `main`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerActionKind {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl ContainerActionKind {
+    /// Past participle used in success logs.
+    pub const fn past(self) -> &'static str {
+        match self {
+            Self::Start => "démarré",
+            Self::Stop => "arrêté",
+            Self::Restart => "redémarré",
+        }
+    }
+
+    /// Prepositional phrase used in failure logs (`Échec … de …`).
+    pub const fn failure(self) -> &'static str {
+        match self {
+            Self::Start => "du démarrage",
+            Self::Stop => "de l'arrêt",
+            Self::Restart => "du redémarrage",
+        }
+    }
+
+    /// Noun used when the action is queued.
+    pub const fn request_noun(self) -> &'static str {
+        match self {
+            Self::Start => "Démarrage",
+            Self::Stop => "Arrêt",
+            Self::Restart => "Redémarrage",
+        }
+    }
+}
+
+/// A container targeted by a lifecycle action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerTarget {
+    pub id: String,
+    pub name: String,
+}
+
+/// A lifecycle action queued for (or awaiting confirmation before) execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerAction {
+    pub kind: ContainerActionKind,
+    pub target: ContainerTarget,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KillTarget {
     pub pid: u32,
@@ -167,6 +228,22 @@ pub struct App {
     ports_search_active: bool,
     ports_focus: PortsFocus,
     ports_refresh_requested: bool,
+    containers: Vec<ContainerInfo>,
+    containers_error: Option<String>,
+    containers_loaded: bool,
+    containers_runtime: Option<RuntimeKind>,
+    containers_selection: usize,
+    containers_only_running: bool,
+    containers_filter: String,
+    containers_search_active: bool,
+    containers_focus: ContainersFocus,
+    containers_logs: Vec<String>,
+    containers_logs_error: Option<String>,
+    containers_logs_id: Option<String>,
+    containers_logs_pending: Option<String>,
+    containers_refresh_requested: bool,
+    pending_container_action: Option<ContainerAction>,
+    container_action_request: Option<ContainerAction>,
     alert_thresholds: AlertThresholds,
     alerts: AlertManager,
     pending_notifications: Vec<String>,
@@ -253,6 +330,26 @@ impl App {
                 PortsFocus::Sidebar
             },
             ports_refresh_requested: section == Section::Ports,
+            containers: Vec::new(),
+            containers_error: None,
+            containers_loaded: false,
+            containers_runtime: None,
+            containers_selection: 0,
+            containers_only_running: false,
+            containers_filter: String::new(),
+            containers_search_active: false,
+            containers_focus: if section == Section::Containers {
+                ContainersFocus::Table
+            } else {
+                ContainersFocus::Sidebar
+            },
+            containers_logs: Vec::new(),
+            containers_logs_error: None,
+            containers_logs_id: None,
+            containers_logs_pending: None,
+            containers_refresh_requested: section == Section::Containers,
+            pending_container_action: None,
+            container_action_request: None,
             alert_thresholds,
             alerts: AlertManager::new(alert_thresholds),
             pending_notifications: Vec::new(),
@@ -927,6 +1024,371 @@ impl App {
         };
     }
 
+    /// Containers matching the active running-only and text filters.
+    pub fn visible_containers(&self) -> Vec<&ContainerInfo> {
+        crate::containers::filter_containers(
+            &self.containers,
+            self.containers_only_running,
+            &self.containers_filter,
+        )
+    }
+
+    pub const fn containers_loaded(&self) -> bool {
+        self.containers_loaded
+    }
+
+    pub fn containers_error(&self) -> Option<&str> {
+        self.containers_error.as_deref()
+    }
+
+    pub const fn containers_runtime(&self) -> Option<RuntimeKind> {
+        self.containers_runtime
+    }
+
+    pub const fn containers_selection(&self) -> usize {
+        self.containers_selection
+    }
+
+    pub const fn containers_only_running(&self) -> bool {
+        self.containers_only_running
+    }
+
+    pub fn containers_filter(&self) -> &str {
+        &self.containers_filter
+    }
+
+    pub const fn containers_search_active(&self) -> bool {
+        self.containers_search_active
+    }
+
+    pub const fn containers_focus(&self) -> ContainersFocus {
+        self.containers_focus
+    }
+
+    pub fn containers_logs(&self) -> &[String] {
+        &self.containers_logs
+    }
+
+    pub fn containers_logs_error(&self) -> Option<&str> {
+        self.containers_logs_error.as_deref()
+    }
+
+    pub fn containers_logs_id(&self) -> Option<&str> {
+        self.containers_logs_id.as_deref()
+    }
+
+    pub fn containers_summary(&self) -> ContainerSummary {
+        crate::containers::summarize(&self.containers)
+    }
+
+    pub fn pending_container_action(&self) -> Option<&ContainerAction> {
+        self.pending_container_action.as_ref()
+    }
+
+    /// Asks the event loop to run `ps -a` again on the next iteration.
+    pub fn request_containers_refresh(&mut self) {
+        self.containers_refresh_requested = true;
+    }
+
+    pub fn take_containers_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.containers_refresh_requested)
+    }
+
+    /// ID whose `logs` output should be fetched next, if any.
+    pub fn take_containers_logs_request(&mut self) -> Option<String> {
+        self.containers_logs_pending.take()
+    }
+
+    /// Stores a fresh container list, keeping the previously selected ID.
+    pub fn apply_containers(&mut self, runtime: RuntimeKind, containers: Vec<ContainerInfo>) {
+        self.containers_runtime = Some(runtime);
+        self.containers = containers;
+        self.containers_error = None;
+        self.containers_loaded = true;
+
+        let previous_id = self.selected_container_id();
+        let selection = match previous_id {
+            Some(id) => self
+                .visible_containers()
+                .iter()
+                .position(|container| container.id == id)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let count = self.visible_containers().len();
+        self.containers_selection = selection.min(count.saturating_sub(1));
+
+        let summary = self.containers_summary();
+        let label = runtime.label();
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "{label} : {} conteneur(s) — {} actif(s)",
+                summary.total, summary.running
+            ),
+        );
+
+        self.containers_logs.clear();
+        self.containers_logs_error = None;
+        self.request_logs_for_selection();
+    }
+
+    pub fn record_containers_error(&mut self, error: &str) {
+        self.containers_runtime = None;
+        self.containers_loaded = true;
+        self.containers_error = Some(error.to_owned());
+        self.push_log(
+            LogLevel::Warn,
+            format!("Conteneurs indisponibles : {error}"),
+        );
+    }
+
+    pub fn apply_containers_logs(&mut self, id: &str, lines: Vec<String>) {
+        if self.selected_container_id().as_deref() != Some(id) {
+            return;
+        }
+
+        self.containers_logs = lines;
+        self.containers_logs_error = None;
+        self.containers_logs_id = Some(id.to_owned());
+    }
+
+    pub fn record_containers_logs_error(&mut self, id: &str, error: &str) {
+        if self.selected_container_id().as_deref() != Some(id) {
+            return;
+        }
+
+        self.containers_logs.clear();
+        self.containers_logs_error = Some(error.to_owned());
+        self.containers_logs_id = Some(id.to_owned());
+        self.push_log(
+            LogLevel::Warn,
+            format!("Logs indisponibles pour {id} : {error}"),
+        );
+    }
+
+    fn selected_container_id(&self) -> Option<String> {
+        self.visible_containers()
+            .get(self.containers_selection)
+            .map(|container| container.id.clone())
+    }
+
+    fn request_logs_for_selection(&mut self) {
+        match self.selected_container_id() {
+            Some(id) => {
+                if self.containers_logs_id.as_deref() != Some(id.as_str()) {
+                    self.containers_logs.clear();
+                    self.containers_logs_error = None;
+                    self.containers_logs_id = Some(id.clone());
+                }
+                self.containers_logs_pending = Some(id);
+            }
+            None => {
+                self.containers_logs_pending = None;
+                self.containers_logs.clear();
+                self.containers_logs_error = None;
+                self.containers_logs_id = None;
+            }
+        }
+    }
+
+    fn select_container_next(&mut self) {
+        let count = self.visible_containers().len();
+        if count == 0 {
+            return;
+        }
+
+        let next = (self.containers_selection + 1) % count;
+        if next != self.containers_selection {
+            self.containers_selection = next;
+            self.request_logs_for_selection();
+        }
+    }
+
+    fn select_container_previous(&mut self) {
+        let count = self.visible_containers().len();
+        if count == 0 {
+            return;
+        }
+
+        let previous = (self.containers_selection + count - 1) % count;
+        if previous != self.containers_selection {
+            self.containers_selection = previous;
+            self.request_logs_for_selection();
+        }
+    }
+
+    fn toggle_containers_running_filter(&mut self) {
+        self.containers_only_running = !self.containers_only_running;
+        self.containers_selection = 0;
+        self.request_logs_for_selection();
+
+        let label = if self.containers_only_running {
+            "en cours d'exécution uniquement"
+        } else {
+            "tous les conteneurs"
+        };
+        self.push_log(LogLevel::Info, format!("Filtre conteneurs : {label}"));
+    }
+
+    fn toggle_containers_focus(&mut self) {
+        self.containers_focus = match self.containers_focus {
+            ContainersFocus::Sidebar => ContainersFocus::Table,
+            ContainersFocus::Table => ContainersFocus::Sidebar,
+        };
+    }
+
+    /// Starts (or asks to stop) the selected container, from the `s` key.
+    fn begin_container_stop_or_start(&mut self) {
+        let Some((running, target)) = self
+            .visible_containers()
+            .get(self.containers_selection)
+            .map(|container| {
+                (
+                    container.is_running(),
+                    ContainerTarget {
+                        id: container.id.clone(),
+                        name: container.name.clone(),
+                    },
+                )
+            })
+        else {
+            return;
+        };
+
+        if running {
+            let name = target.name.clone();
+            self.pending_container_action = Some(ContainerAction {
+                kind: ContainerActionKind::Stop,
+                target,
+            });
+            self.push_log(
+                LogLevel::Info,
+                format!("Confirmation demandée pour arrêter {name}"),
+            );
+        } else {
+            let name = target.name.clone();
+            self.push_log(LogLevel::Info, format!("Démarrage demandé : {name}"));
+            self.container_action_request = Some(ContainerAction {
+                kind: ContainerActionKind::Start,
+                target,
+            });
+        }
+    }
+
+    /// Asks to restart the selected container (always confirmed).
+    fn begin_container_restart(&mut self) {
+        let Some(target) = self
+            .visible_containers()
+            .get(self.containers_selection)
+            .map(|container| ContainerTarget {
+                id: container.id.clone(),
+                name: container.name.clone(),
+            })
+        else {
+            return;
+        };
+
+        let name = target.name.clone();
+        self.pending_container_action = Some(ContainerAction {
+            kind: ContainerActionKind::Restart,
+            target,
+        });
+        self.push_log(
+            LogLevel::Info,
+            format!("Confirmation demandée pour redémarrer {name}"),
+        );
+    }
+
+    fn handle_container_confirmation(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.confirm_container_action();
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.cancel_container_action();
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_container_action(&mut self) {
+        let Some(action) = self.pending_container_action.take() else {
+            return;
+        };
+
+        let noun = action.kind.request_noun();
+        let name = action.target.name.as_str();
+        self.push_log(LogLevel::Info, format!("{noun} demandé : {name}"));
+        self.container_action_request = Some(action);
+    }
+
+    fn cancel_container_action(&mut self) {
+        let Some(action) = self.pending_container_action.take() else {
+            return;
+        };
+
+        let name = action.target.name.as_str();
+        self.push_log(LogLevel::Info, format!("Action annulée : {name}"));
+    }
+
+    pub fn take_container_action_request(&mut self) -> Option<ContainerAction> {
+        self.container_action_request.take()
+    }
+
+    pub fn record_container_action_result(
+        &mut self,
+        action: &ContainerAction,
+        result: Result<String, String>,
+    ) {
+        let name = action.target.name.as_str();
+
+        match result {
+            Ok(_) => self.push_log(
+                LogLevel::Info,
+                format!("Conteneur {} : {name}", action.kind.past()),
+            ),
+            Err(error) => self.push_log(
+                LogLevel::Error,
+                format!("Échec {} de {name} : {error}", action.kind.failure()),
+            ),
+        }
+    }
+
+    fn handle_containers_search_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Esc => {
+                self.containers_search_active = false;
+                self.containers_filter.clear();
+                self.containers_selection = 0;
+                self.request_logs_for_selection();
+                self.push_log(LogLevel::Info, "Recherche conteneurs effacée");
+            }
+            KeyCode::Enter => {
+                self.containers_search_active = false;
+                if !self.containers_filter.is_empty() {
+                    let filter = self.containers_filter.clone();
+                    self.push_log(
+                        LogLevel::Info,
+                        format!("Filtre conteneurs appliqué : {filter}"),
+                    );
+                }
+            }
+            KeyCode::Backspace => {
+                if self.containers_filter.pop().is_some() {
+                    self.containers_selection = 0;
+                    self.request_logs_for_selection();
+                }
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                self.containers_filter.push(character);
+                self.containers_selection = 0;
+                self.request_logs_for_selection();
+            }
+            _ => {}
+        }
+    }
+
     fn after_section_change(&mut self) {
         self.services_search_active = false;
         self.ports_search_active = false;
@@ -944,6 +1406,13 @@ impl App {
                 self.request_ports_refresh();
                 if !self.ports_loaded {
                     self.push_log(LogLevel::Info, "Chargement des ports et connexions…");
+                }
+            }
+            Section::Containers => {
+                self.containers_focus = ContainersFocus::Table;
+                self.request_containers_refresh();
+                if !self.containers_loaded {
+                    self.push_log(LogLevel::Info, "Chargement des conteneurs…");
                 }
             }
             _ => {}
@@ -1100,6 +1569,13 @@ impl App {
                     self.select_port_previous();
                 }
             }
+            Section::Containers if self.containers_focus == ContainersFocus::Table => {
+                if down {
+                    self.select_container_next();
+                } else {
+                    self.select_container_previous();
+                }
+            }
             Section::Logs => {
                 if down {
                     self.scroll_logs_down(MOUSE_SCROLL_STEP);
@@ -1122,6 +1598,11 @@ impl App {
             return;
         }
 
+        if self.pending_container_action.is_some() {
+            self.handle_container_confirmation(key);
+            return;
+        }
+
         if self.services_search_active {
             self.handle_services_search_key(key);
             return;
@@ -1129,6 +1610,11 @@ impl App {
 
         if self.ports_search_active {
             self.handle_ports_search_key(key);
+            return;
+        }
+
+        if self.containers_search_active {
+            self.handle_containers_search_key(key);
             return;
         }
 
@@ -1161,6 +1647,15 @@ impl App {
             KeyCode::Right if self.section() == Section::Ports => {
                 self.ports_focus = PortsFocus::Table;
             }
+            KeyCode::Tab if self.section() == Section::Containers => {
+                self.toggle_containers_focus();
+            }
+            KeyCode::Left if self.section() == Section::Containers => {
+                self.containers_focus = ContainersFocus::Sidebar;
+            }
+            KeyCode::Right if self.section() == Section::Containers => {
+                self.containers_focus = ContainersFocus::Table;
+            }
             KeyCode::Left if self.section() == Section::Settings => self.previous_theme(),
             KeyCode::Right if self.section() == Section::Settings => self.next_theme(),
             KeyCode::Char('/') if self.section() == Section::Processes => {
@@ -1177,6 +1672,23 @@ impl App {
             KeyCode::Char('/') if self.section() == Section::Ports => {
                 self.ports_focus = PortsFocus::Table;
                 self.ports_search_active = true;
+            }
+            KeyCode::Char('/') if self.section() == Section::Containers => {
+                self.containers_focus = ContainersFocus::Table;
+                self.containers_search_active = true;
+            }
+            KeyCode::Char('a') if self.section() == Section::Containers => {
+                self.toggle_containers_running_filter();
+            }
+            KeyCode::Char('s') if self.section() == Section::Containers => {
+                self.begin_container_stop_or_start();
+            }
+            KeyCode::Char('R') if self.section() == Section::Containers => {
+                self.begin_container_restart();
+            }
+            KeyCode::Char('r') if self.section() == Section::Containers => {
+                self.push_log(LogLevel::Info, "Rafraîchissement des conteneurs demandé");
+                self.request_containers_refresh();
             }
             KeyCode::Char('l') if self.section() == Section::Ports => {
                 self.toggle_ports_listening();
@@ -1242,6 +1754,10 @@ impl App {
             self.select_service_previous();
         } else if self.section() == Section::Ports && self.ports_focus == PortsFocus::Table {
             self.select_port_previous();
+        } else if self.section() == Section::Containers
+            && self.containers_focus == ContainersFocus::Table
+        {
+            self.select_container_previous();
         } else {
             self.select_previous();
         }
@@ -1255,6 +1771,10 @@ impl App {
             self.select_service_next();
         } else if self.section() == Section::Ports && self.ports_focus == PortsFocus::Table {
             self.select_port_next();
+        } else if self.section() == Section::Containers
+            && self.containers_focus == ContainersFocus::Table
+        {
+            self.select_container_next();
         } else {
             self.select_next();
         }
@@ -2408,5 +2928,234 @@ mod tests {
 
         app.handle_mouse(wheel_down(60, 10));
         assert_eq!(app.log_scroll(), 0);
+    }
+
+    fn container(id: &str, name: &str, image: &str, state: &str) -> ContainerInfo {
+        ContainerInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            image: image.to_owned(),
+            state: state.to_owned(),
+            status: if state == "running" {
+                "Up 2 hours".to_owned()
+            } else {
+                "Exited (0) 5 minutes ago".to_owned()
+            },
+            ports: String::new(),
+        }
+    }
+
+    fn test_app_with_containers() -> App {
+        let mut app = App::new(1000, Section::Containers, SystemSnapshot::default());
+        app.apply_containers(
+            RuntimeKind::Docker,
+            vec![
+                container("a1b2c3d4e5f6", "web", "nginx:latest", "running"),
+                container("f1e2d3c4b5a6", "cache", "redis:7", "exited"),
+                container("b1c2d3e4f5a6", "worker", "worker:1", "running"),
+            ],
+        );
+        let _ = app.take_containers_logs_request();
+        let _ = app.take_containers_refresh_request();
+        app
+    }
+
+    #[test]
+    fn containers_tab_starts_focused_and_requests_a_refresh() {
+        let mut app = App::new(1000, Section::Containers, SystemSnapshot::default());
+        assert_eq!(app.containers_focus(), ContainersFocus::Table);
+        assert!(app.take_containers_refresh_request());
+    }
+
+    #[test]
+    fn container_navigation_moves_selection_and_queues_logs() {
+        let mut app = test_app_with_containers();
+        assert_eq!(app.containers_selection(), 0);
+
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(app.containers_selection(), 1);
+        assert_eq!(
+            app.take_containers_logs_request().as_deref(),
+            Some("f1e2d3c4b5a6")
+        );
+
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.containers_selection(), 0);
+    }
+
+    #[test]
+    fn a_toggles_running_containers_only() {
+        let mut app = test_app_with_containers();
+        assert_eq!(app.visible_containers().len(), 3);
+
+        app.handle_key(KeyCode::Char('a'));
+        assert!(app.containers_only_running());
+        let names: Vec<&str> = app
+            .visible_containers()
+            .iter()
+            .map(|container| container.name.as_str())
+            .collect();
+        assert_eq!(names, ["web", "worker"]);
+        assert_eq!(app.containers_selection(), 0);
+
+        app.handle_key(KeyCode::Char('a'));
+        assert!(!app.containers_only_running());
+        assert_eq!(app.visible_containers().len(), 3);
+    }
+
+    #[test]
+    fn containers_search_filters_name_and_image() {
+        let mut app = test_app_with_containers();
+        app.handle_key(KeyCode::Char('/'));
+        assert!(app.containers_search_active());
+
+        for character in "NGINX".chars() {
+            app.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(app.visible_containers().len(), 1);
+        assert_eq!(
+            app.take_containers_logs_request().as_deref(),
+            Some("a1b2c3d4e5f6")
+        );
+
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.containers_search_active());
+        assert!(app.containers_filter().is_empty());
+        assert_eq!(app.visible_containers().len(), 3);
+    }
+
+    #[test]
+    fn s_on_running_container_opens_stop_confirmation() {
+        let mut app = test_app_with_containers();
+        app.handle_key(KeyCode::Char('s'));
+
+        let pending = app
+            .pending_container_action()
+            .expect("a confirmation should be pending");
+        assert_eq!(pending.kind, ContainerActionKind::Stop);
+        assert_eq!(pending.target.name, "web");
+        assert!(app.take_container_action_request().is_none());
+
+        app.handle_key(KeyCode::Char('y'));
+        assert!(app.pending_container_action().is_none());
+        let request = app
+            .take_container_action_request()
+            .expect("the stop should be queued");
+        assert_eq!(request.kind, ContainerActionKind::Stop);
+        assert_eq!(request.target.id, "a1b2c3d4e5f6");
+    }
+
+    #[test]
+    fn s_on_stopped_container_starts_immediately() {
+        let mut app = test_app_with_containers();
+        app.handle_key(KeyCode::Char('j'));
+        app.handle_key(KeyCode::Char('s'));
+
+        assert!(app.pending_container_action().is_none());
+        let request = app
+            .take_container_action_request()
+            .expect("the start should be queued");
+        assert_eq!(request.kind, ContainerActionKind::Start);
+        assert_eq!(request.target.name, "cache");
+    }
+
+    #[test]
+    fn restart_always_asks_for_confirmation() {
+        let mut app = test_app_with_containers();
+        app.handle_key(KeyCode::Char('R'));
+
+        let pending = app
+            .pending_container_action()
+            .expect("a confirmation should be pending");
+        assert_eq!(pending.kind, ContainerActionKind::Restart);
+
+        app.handle_key(KeyCode::Char('n'));
+        assert!(app.pending_container_action().is_none());
+        assert!(app.take_container_action_request().is_none());
+
+        app.handle_key(KeyCode::Char('R'));
+        app.handle_key(KeyCode::Esc);
+        assert!(app.pending_container_action().is_none());
+        assert!(app.take_container_action_request().is_none());
+    }
+
+    #[test]
+    fn container_actions_do_nothing_without_selection() {
+        let mut app = App::new(1000, Section::Containers, SystemSnapshot::default());
+        app.handle_key(KeyCode::Char('s'));
+        app.handle_key(KeyCode::Char('R'));
+
+        assert!(app.pending_container_action().is_none());
+        assert!(app.take_container_action_request().is_none());
+    }
+
+    #[test]
+    fn r_requests_an_immediate_containers_refresh() {
+        let mut app = test_app_with_containers();
+        assert!(!app.take_containers_refresh_request());
+
+        app.handle_key(KeyCode::Char('r'));
+
+        assert!(app.take_containers_refresh_request());
+    }
+
+    #[test]
+    fn apply_containers_keeps_the_selected_id() {
+        let mut app = test_app_with_containers();
+        app.handle_key(KeyCode::Char('j'));
+        let _ = app.take_containers_logs_request();
+
+        app.apply_containers(
+            RuntimeKind::Docker,
+            vec![
+                container("b1c2d3e4f5a6", "worker", "worker:1", "running"),
+                container("f1e2d3c4b5a6", "cache", "redis:7", "exited"),
+            ],
+        );
+
+        assert_eq!(app.containers_selection(), 1);
+        assert_eq!(
+            app.take_containers_logs_request().as_deref(),
+            Some("f1e2d3c4b5a6")
+        );
+    }
+
+    #[test]
+    fn record_action_result_logs_outcome() {
+        let mut app = test_app_with_containers();
+        let action = ContainerAction {
+            kind: ContainerActionKind::Stop,
+            target: ContainerTarget {
+                id: "a1b2c3d4e5f6".to_owned(),
+                name: "web".to_owned(),
+            },
+        };
+
+        app.record_container_action_result(&action, Ok("web".to_owned()));
+        assert_eq!(
+            app.logs.last().map(|entry| entry.message.as_str()),
+            Some("Conteneur arrêté : web")
+        );
+
+        app.record_container_action_result(&action, Err("boom".to_owned()));
+        assert_eq!(
+            app.logs.last().map(|entry| entry.message.as_str()),
+            Some("Échec de l'arrêt de web : boom")
+        );
+    }
+
+    #[test]
+    fn wheel_scrolls_container_selection() {
+        let mut app = test_app_with_containers();
+
+        app.handle_mouse(wheel_down(60, 10));
+        assert_eq!(app.containers_selection(), 1);
+        assert_eq!(
+            app.take_containers_logs_request().as_deref(),
+            Some("f1e2d3c4b5a6")
+        );
+
+        app.handle_mouse(wheel_up(60, 10));
+        assert_eq!(app.containers_selection(), 0);
     }
 }

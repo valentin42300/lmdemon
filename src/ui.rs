@@ -13,9 +13,10 @@ use ratatui::{
 };
 
 use crate::app::{
-    App, HISTORY_LEN, LogEntry, LogLevel, MAX_REFRESH_MS, MIN_REFRESH_MS, PortsFocus, ProcessFocus,
-    ProcessSort, Section, ServicesFocus,
+    App, ContainerActionKind, ContainersFocus, HISTORY_LEN, LogEntry, LogLevel, MAX_REFRESH_MS,
+    MIN_REFRESH_MS, PortsFocus, ProcessFocus, ProcessSort, Section, ServicesFocus,
 };
+use crate::containers::ContainerInfo;
 use crate::ports::{AddressScope, SocketInfo};
 use crate::services::ServiceUnit;
 use crate::system::{
@@ -37,6 +38,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_body(frame, body, app, theme);
     render_footer(frame, footer, app, theme);
     render_kill_popup(frame, app, theme);
+    render_container_popup(frame, app, theme);
     render_help_popup(frame, app, theme);
 }
 
@@ -162,6 +164,7 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         Section::Processes => render_processes(frame, inner, app, theme),
         Section::Services => render_services(frame, inner, app, theme),
         Section::Ports => render_ports(frame, inner, app, theme),
+        Section::Containers => render_containers(frame, inner, app, theme),
         Section::Network => render_network_disks(frame, inner, app, theme),
         Section::Settings => render_settings(frame, inner, app, theme),
     }
@@ -552,6 +555,231 @@ fn render_cpu_cores(frame: &mut Frame, area: Rect, system: &SystemSnapshot, them
             format!("{percentage:.0}%"),
             gauge_color(theme, value),
         );
+    }
+}
+
+fn render_containers(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let [table_area, preview_area] =
+        Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area);
+
+    render_container_table(frame, table_area, app, theme);
+    render_container_preview(frame, preview_area, app, theme);
+}
+
+fn render_container_table(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let [status_area, table_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+
+    let summary = app.containers_summary();
+    let filter = app.containers_filter();
+    let runtime_label = app
+        .containers_runtime()
+        .map(|runtime| runtime.label())
+        .unwrap_or("Aucun runtime");
+    let status_text = if app.containers_search_active() {
+        format!("/ Recherche : {filter}_")
+    } else if let Some(error) = app.containers_error() {
+        format!("moteur indisponible — {error}")
+    } else if !app.containers_loaded() {
+        "Chargement des conteneurs…".to_owned()
+    } else {
+        let mode = if app.containers_only_running() {
+            "en cours uniquement"
+        } else {
+            "tous les conteneurs"
+        };
+        let filter_label = if filter.is_empty() {
+            String::new()
+        } else {
+            format!(" — filtre « {filter} »")
+        };
+        format!(
+            "{runtime_label} — {} conteneur(s), {} actif(s) — {mode}{filter_label}",
+            summary.total, summary.running
+        )
+    };
+
+    let status_style = if app.containers_search_active() {
+        Style::new().fg(theme.warning).add_modifier(Modifier::BOLD)
+    } else if app.containers_error().is_some() {
+        Style::new().fg(theme.critical)
+    } else if !app.containers_loaded() {
+        Style::new().fg(theme.dim)
+    } else if summary.running == 0 && summary.total > 0 {
+        Style::new().fg(theme.warning)
+    } else {
+        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD)
+    };
+    frame.render_widget(Paragraph::new(status_text).style(status_style), status_area);
+
+    let containers = app.visible_containers();
+    let focused = app.containers_focus() == ContainersFocus::Table;
+    let block = Block::bordered()
+        .title(
+            Line::from(" Conteneurs ")
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(if focused {
+            theme.border_active
+        } else {
+            theme.border_inactive
+        }));
+    let inner = block.inner(table_area);
+    frame.render_widget(block, table_area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if containers.is_empty() {
+        let message = if !app.containers_loaded() {
+            "Chargement des conteneurs…"
+        } else if app.containers_error().is_some() {
+            "Liste des conteneurs indisponible"
+        } else if app.containers_only_running() && filter.is_empty() {
+            "Aucun conteneur en cours d'exécution"
+        } else {
+            "Aucun conteneur ne correspond aux filtres"
+        };
+        frame.render_widget(
+            Paragraph::new(message).style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    let header = Row::new(vec![
+        Cell::from("ID"),
+        Cell::from("Nom"),
+        Cell::from("Image"),
+        Cell::from("État"),
+        Cell::from("Statut"),
+        Cell::from("Ports"),
+    ])
+    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD));
+
+    let rows = containers.iter().map(|container| {
+        let ports = if container.ports.trim().is_empty() {
+            "—".to_owned()
+        } else {
+            container.ports.clone()
+        };
+        // Names stay in the theme text color so they remain readable even
+        // when the row state (dim gray for stopped containers) is dark.
+        let name = Span::styled(
+            container.name.clone(),
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+        );
+
+        Row::new(vec![
+            Cell::from(container.id.clone()),
+            Cell::from(name),
+            Cell::from(container.image.clone()),
+            Cell::from(container.state.clone()),
+            Cell::from(container.status.clone()),
+            Cell::from(ports),
+        ])
+        .style(container_row_style(theme, container))
+    });
+
+    let widths = [
+        Constraint::Length(13),
+        Constraint::Min(10),
+        Constraint::Min(12),
+        Constraint::Length(10),
+        Constraint::Min(14),
+        Constraint::Min(10),
+    ];
+
+    let highlight_style = if focused {
+        Style::new()
+            .fg(theme.selection_text)
+            .bg(theme.selection)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.text)
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Style::new().fg(theme.text))
+        .row_highlight_style(highlight_style)
+        .highlight_symbol(if focused { "▶ " } else { "  " });
+
+    let mut state = TableState::default();
+    state.select(Some(
+        app.containers_selection()
+            .min(containers.len().saturating_sub(1)),
+    ));
+    frame.render_stateful_widget(table, inner, &mut state);
+}
+
+fn render_container_preview(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let title = match app.containers_logs_id() {
+        Some(id) => format!(" Logs conteneur — {id} "),
+        None => " Logs conteneur ".to_owned(),
+    };
+    let block = Block::bordered()
+        .title(Line::from(title).style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)))
+        .border_style(Style::new().fg(theme.border_inactive));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if app.visible_containers().is_empty() {
+        frame.render_widget(
+            Paragraph::new("Aucun conteneur sélectionné").style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    if let Some(error) = app.containers_logs_error() {
+        frame.render_widget(
+            Paragraph::new(format!("logs indisponibles : {error}"))
+                .style(Style::new().fg(theme.critical)),
+            inner,
+        );
+        return;
+    }
+
+    let logs = app.containers_logs();
+    if logs.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Aucune sortie récente").style(Style::new().fg(theme.dim)),
+            inner,
+        );
+        return;
+    }
+
+    let height = inner.height as usize;
+    let start = logs.len().saturating_sub(height);
+    let lines: Vec<Line> = logs[start..]
+        .iter()
+        .map(|line| Line::from(Span::styled(line.clone(), Style::new().fg(theme.text))))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn container_row_style(theme: Theme, container: &ContainerInfo) -> Style {
+    if container.is_running() {
+        Style::new().fg(theme.ok)
+    } else if container.is_paused() {
+        Style::new().fg(theme.warning)
+    } else {
+        Style::new().fg(theme.dim)
     }
 }
 
@@ -1441,6 +1669,29 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                 spans.extend([Span::styled(" Tab/→ ", key_style), Span::raw("sockets   ")]);
             }
         }
+        Section::Containers => {
+            if app.containers_focus() == ContainersFocus::Table {
+                spans.extend([
+                    Span::styled(" a ", key_style),
+                    Span::raw("tous   "),
+                    Span::styled(" / ", key_style),
+                    Span::raw("rechercher   "),
+                    Span::styled(" s ", key_style),
+                    Span::raw("démarrer/arrêter   "),
+                    Span::styled(" R ", key_style),
+                    Span::raw("redémarrer   "),
+                    Span::styled(" r ", key_style),
+                    Span::raw("rafraîchir   "),
+                    Span::styled(" Tab ", key_style),
+                    Span::raw("menu   "),
+                ]);
+            } else {
+                spans.extend([
+                    Span::styled(" Tab/→ ", key_style),
+                    Span::raw("conteneurs   "),
+                ]);
+            }
+        }
         Section::Logs => {
             spans.extend([
                 Span::styled(" PgUp/PgDn ", key_style),
@@ -1658,6 +1909,13 @@ fn section_help_lines(section: Section) -> Vec<Line<'static>> {
             Line::from("/ : rechercher"),
             Line::from("r : rafraîchir"),
         ],
+        Section::Containers => vec![
+            Line::from("a : tous / en cours"),
+            Line::from("/ : rechercher"),
+            Line::from("s : démarrer / arrêter"),
+            Line::from("R : redémarrer"),
+            Line::from("r : rafraîchir"),
+        ],
         Section::Logs => vec![Line::from("PgHaut/PgBas ou u/d : défiler")],
         Section::Settings => vec![
             Line::from("+ / - : vitesse de rafraîchissement"),
@@ -1670,6 +1928,58 @@ fn section_help_lines(section: Section) -> Vec<Line<'static>> {
             vec![Line::from("(aucun raccourci spécifique)")]
         }
     }
+}
+
+fn render_container_popup(frame: &mut Frame, app: &App, theme: Theme) {
+    let Some(action) = app.pending_container_action() else {
+        return;
+    };
+
+    let verb = match action.kind {
+        ContainerActionKind::Stop => "Arrêter",
+        ContainerActionKind::Restart => "Redémarrer",
+        ContainerActionKind::Start => "Démarrer",
+    };
+    let name = action.target.name.as_str();
+    let id = action.target.id.as_str();
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{verb} "), Style::new().fg(theme.text)),
+            Span::styled(
+                name.to_owned(),
+                Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" ({id}) ?"), Style::new().fg(theme.text)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("y", Style::new().fg(theme.ok).add_modifier(Modifier::BOLD)),
+            Span::styled(" : confirmer    ", Style::new().fg(theme.text)),
+            Span::styled(
+                "n / Échap",
+                Style::new().fg(theme.critical).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" : annuler", Style::new().fg(theme.text)),
+        ]),
+    ];
+
+    let block = Block::bordered()
+        .title(
+            Line::from(" Conteneur ")
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(theme.warning))
+        .padding(Padding::horizontal(2));
+
+    let area = centered_rect(frame.area(), 60, 7);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::new().fg(theme.text))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
@@ -1688,6 +1998,7 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
 mod tests {
     use super::*;
     use crate::app::App;
+    use crate::containers::RuntimeKind;
     use crate::system::{
         BatterySnapshot, BatteryState, DiskSnapshot, NetworkSnapshot, ProcessSnapshot,
         ThermalSnapshot,
@@ -2057,6 +2368,166 @@ mod tests {
             assert!(text.contains("[ZEN]"));
             assert!(!text.contains("Navigation"));
         }
+    }
+
+    fn container_row(
+        id: &str,
+        name: &str,
+        image: &str,
+        state: &str,
+        status: &str,
+        ports: &str,
+    ) -> ContainerInfo {
+        ContainerInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            image: image.to_owned(),
+            state: state.to_owned(),
+            status: status.to_owned(),
+            ports: ports.to_owned(),
+        }
+    }
+
+    fn test_app_with_containers() -> App {
+        let mut app = App::new(1000, Section::Containers, test_snapshot());
+        app.apply_containers(
+            RuntimeKind::Docker,
+            vec![
+                container_row(
+                    "a1b2c3d4e5f6",
+                    "web",
+                    "nginx:latest",
+                    "running",
+                    "Up 2 hours",
+                    "0.0.0.0:8080->80/tcp",
+                ),
+                container_row(
+                    "f1e2d3c4b5a6",
+                    "cache",
+                    "redis:7",
+                    "exited",
+                    "Exited (0) 5 minutes ago",
+                    "",
+                ),
+            ],
+        );
+        app.apply_containers_logs(
+            "a1b2c3d4e5f6",
+            vec![
+                "nginx started".to_owned(),
+                "listening on port 80".to_owned(),
+            ],
+        );
+        let _ = app.take_containers_logs_request();
+        let _ = app.take_containers_refresh_request();
+        app
+    }
+
+    #[test]
+    fn renders_containers_tab_with_logs_preview() {
+        let app = test_app_with_containers();
+
+        for (width, height) in [(120, 40), (80, 24), (40, 12)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).expect("test backend");
+            terminal
+                .draw(|frame| render(frame, &app))
+                .expect("containers tab should render");
+        }
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("containers tab should render");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Docker"));
+        assert!(text.contains("1 actif"));
+        assert!(text.contains("web"));
+        assert!(text.contains("nginx:latest"));
+        assert!(text.contains("Up 2 hours"));
+        assert!(text.contains("nginx started"));
+    }
+
+    #[test]
+    fn renders_containers_tab_without_runtime() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let mut app = App::new(1000, Section::Containers, test_snapshot());
+        app.record_containers_error("ni docker ni podman détecté");
+
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("containers tab should render without a runtime");
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("moteur indisponible"));
+        assert!(text.contains("Liste des conteneurs indisponible"));
+    }
+
+    #[test]
+    fn renders_containers_tab_loading() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let app = App::new(1000, Section::Containers, test_snapshot());
+
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("containers tab should render while loading");
+
+        assert!(buffer_text(&terminal).contains("Chargement des conteneurs"));
+    }
+
+    #[test]
+    fn container_names_use_readable_text_color() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let mut app = test_app_with_containers();
+        // Move the selection away so `web` is rendered with its base style,
+        // not the selection highlight.
+        app.handle_key(KeyCode::Char('j'));
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("containers tab should render");
+
+        // Whatever the row state color (green running, dim gray stopped),
+        // every name cell must stay in the bright theme text color.
+        let theme = app.theme();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        let cells = buffer.content();
+
+        let mut found = false;
+        for (index, cell) in cells.iter().enumerate() {
+            let x = index % width;
+            if x + 2 < width
+                && cell.symbol() == "w"
+                && cells[index + 1].symbol() == "e"
+                && cells[index + 2].symbol() == "b"
+            {
+                assert_eq!(cell.fg, theme.text);
+                assert_eq!(cells[index + 1].fg, theme.text);
+                assert_eq!(cells[index + 2].fg, theme.text);
+                found = true;
+            }
+        }
+        assert!(found, "the web container row should be rendered");
+    }
+
+    #[test]
+    fn renders_container_stop_confirmation() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let mut app = test_app_with_containers();
+        app.handle_key(KeyCode::Char('s'));
+
+        terminal
+            .draw(|frame| render(frame, &app))
+            .expect("confirmation popup should render");
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Arrêter"));
+        assert!(text.contains("web"));
     }
 
     #[test]

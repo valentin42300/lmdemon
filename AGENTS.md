@@ -89,6 +89,13 @@ Toolchain: edition 2024 needs Rust >= 1.85 (local toolchain is 1.100).
   draws. Entering the tab auto-focuses the socket table (`Tab`/`←` returns to
   the sidebar). In the tab `l` toggles all sockets vs `LISTEN` only, `/` filters
   live on port number or process name (`Échap` clears), and `r` refreshes.
+- Containers are fetched on demand the same way (`containers_refresh_requested`,
+  `containers::fetch_containers()`). Entering the tab auto-focuses the table;
+  the bottom panel shows `logs --tail 25` of the selection. In the tab `a`
+  toggles all vs running only, `/` filters on name/image, `s` starts (or stops
+  with `y` confirmation), `R` restarts (with confirmation), `r` refreshes.
+  Docker is preferred when both runtimes exist; missing runtimes, daemon
+  errors and `-*` IDs degrade to UI messages, never panics.
 - `src/ports.rs` parses the header-less `ss -tunapH` output: six whitespace
   columns then the `users:(("name",pid=…))` tail (which may contain spaces).
   IPv6 endpoints keep their brackets (`[::]:22`); sorting puts `LISTEN` first,

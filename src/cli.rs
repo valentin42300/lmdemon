@@ -29,6 +29,7 @@ pub enum Tab {
     Processes,
     Services,
     Ports,
+    Containers,
     Network,
     Settings,
 }
@@ -42,6 +43,7 @@ impl Tab {
             Self::Processes => Section::Processes,
             Self::Services => Section::Services,
             Self::Ports => Section::Ports,
+            Self::Containers => Section::Containers,
             Self::Network => Section::Network,
             Self::Settings => Section::Settings,
         }
@@ -79,6 +81,13 @@ mod tests {
         let cli =
             Cli::try_parse_from(["mon_app", "--tab", "ports"]).expect("ports tab should parse");
         assert_eq!(cli.tab.section(), Section::Ports);
+    }
+
+    #[test]
+    fn parses_containers_tab() {
+        let cli = Cli::try_parse_from(["mon_app", "--tab", "containers"])
+            .expect("containers tab should parse");
+        assert_eq!(cli.tab.section(), Section::Containers);
     }
 
     #[test]
