@@ -16,7 +16,6 @@ use crate::app::{
     App, ContainerActionKind, ContainersFocus, HISTORY_LEN, LogEntry, LogLevel, MAX_REFRESH_MS,
     MIN_REFRESH_MS, PortsFocus, ProcessFocus, ProcessSort, Section, ServicesFocus,
 };
-use crate::containers::ContainerInfo;
 use crate::ports::{AddressScope, SocketInfo};
 use crate::services::ServiceUnit;
 use crate::system::{
@@ -668,8 +667,8 @@ fn render_container_table(frame: &mut Frame, area: Rect, app: &App, theme: Theme
         } else {
             container.ports.clone()
         };
-        // Names stay in the theme text color so they remain readable even
-        // when the row state (dim gray for stopped containers) is dark.
+        // The whole row stays in the theme text color so every container
+        // remains readable; names are bolded as the primary identifier.
         let name = Span::styled(
             container.name.clone(),
             Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
@@ -683,7 +682,7 @@ fn render_container_table(frame: &mut Frame, area: Rect, app: &App, theme: Theme
             Cell::from(container.status.clone()),
             Cell::from(ports),
         ])
-        .style(container_row_style(theme, container))
+        .style(Style::new().fg(theme.text))
     });
 
     let widths = [
@@ -771,16 +770,6 @@ fn render_container_preview(frame: &mut Frame, area: Rect, app: &App, theme: The
         .map(|line| Line::from(Span::styled(line.clone(), Style::new().fg(theme.text))))
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn container_row_style(theme: Theme, container: &ContainerInfo) -> Style {
-    if container.is_running() {
-        Style::new().fg(theme.ok)
-    } else if container.is_paused() {
-        Style::new().fg(theme.warning)
-    } else {
-        Style::new().fg(theme.dim)
-    }
 }
 
 fn render_network_disks(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
@@ -1998,7 +1987,7 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
 mod tests {
     use super::*;
     use crate::app::App;
-    use crate::containers::RuntimeKind;
+    use crate::containers::{ContainerInfo, RuntimeKind};
     use crate::system::{
         BatterySnapshot, BatteryState, DiskSnapshot, NetworkSnapshot, ProcessSnapshot,
         ThermalSnapshot,
@@ -2479,7 +2468,7 @@ mod tests {
     }
 
     #[test]
-    fn container_names_use_readable_text_color() {
+    fn container_rows_use_readable_text_color() {
         let backend = TestBackend::new(120, 40);
         let mut terminal = Terminal::new(backend).expect("test backend");
         let mut app = test_app_with_containers();
@@ -2490,14 +2479,16 @@ mod tests {
             .draw(|frame| render(frame, &app))
             .expect("containers tab should render");
 
-        // Whatever the row state color (green running, dim gray stopped),
-        // every name cell must stay in the bright theme text color.
+        // The whole row (name and every other cell) must stay in the bright
+        // theme text color, whatever the container state.
         let theme = app.theme();
         let buffer = terminal.backend().buffer();
         let width = buffer.area.width as usize;
         let cells = buffer.content();
+        let text_at = |index: usize| cells[index].fg;
 
-        let mut found = false;
+        let mut found_name = false;
+        let mut found_id = false;
         for (index, cell) in cells.iter().enumerate() {
             let x = index % width;
             if x + 2 < width
@@ -2505,13 +2496,24 @@ mod tests {
                 && cells[index + 1].symbol() == "e"
                 && cells[index + 2].symbol() == "b"
             {
-                assert_eq!(cell.fg, theme.text);
-                assert_eq!(cells[index + 1].fg, theme.text);
-                assert_eq!(cells[index + 2].fg, theme.text);
-                found = true;
+                assert_eq!(text_at(index), theme.text);
+                assert_eq!(text_at(index + 1), theme.text);
+                assert_eq!(text_at(index + 2), theme.text);
+                found_name = true;
+            }
+            if x + 3 < width
+                && cell.symbol() == "a"
+                && cells[index + 1].symbol() == "1"
+                && cells[index + 2].symbol() == "b"
+                && cells[index + 3].symbol() == "2"
+            {
+                assert_eq!(text_at(index), theme.text);
+                assert_eq!(text_at(index + 3), theme.text);
+                found_id = true;
             }
         }
-        assert!(found, "the web container row should be rendered");
+        assert!(found_name, "the web container row should be rendered");
+        assert!(found_id, "the web container ID should be rendered");
     }
 
     #[test]

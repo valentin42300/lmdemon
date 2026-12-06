@@ -47,11 +47,6 @@ impl ContainerInfo {
         self.state.eq_ignore_ascii_case("running")
     }
 
-    pub fn is_paused(&self) -> bool {
-        let state = self.state.to_ascii_lowercase();
-        state == "paused" || state == "restarting"
-    }
-
     /// Case-insensitive match on the container name or its image.
     pub fn matches(&self, filter: &str) -> bool {
         if filter.is_empty() {
@@ -447,26 +442,6 @@ mod tests {
     fn rejects_invalid_json() {
         assert!(parse_ps("not json", RuntimeKind::Docker).is_err());
         assert!(parse_ps("[{\"Id\":", RuntimeKind::Podman).is_err());
-    }
-
-    #[test]
-    fn paused_or_restarting_counts_as_paused() {
-        let paused = ContainerInfo {
-            state: "paused".to_owned(),
-            ..ContainerInfo::default()
-        };
-        let restarting = ContainerInfo {
-            state: "Restarting".to_owned(),
-            ..ContainerInfo::default()
-        };
-        let exited = ContainerInfo {
-            state: "exited".to_owned(),
-            ..ContainerInfo::default()
-        };
-        assert!(paused.is_paused());
-        assert!(restarting.is_paused());
-        assert!(!exited.is_paused());
-        assert!(!exited.is_running());
     }
 
     #[test]
