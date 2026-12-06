@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::Serialize;
 use starship_battery::{
     Manager,
     units::{power, ratio, time},
@@ -17,7 +18,7 @@ pub const NETWORK_HISTORY_LEN: usize = 60;
 const VIRTUAL_FILESYSTEMS: [&str; 4] = ["tmpfs", "devtmpfs", "squashfs", "overlay"];
 
 /// A process row displayed in the Processes tab.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProcessSnapshot {
     pub pid: u32,
     pub name: String,
@@ -27,7 +28,7 @@ pub struct ProcessSnapshot {
 }
 
 /// A network interface row displayed in the Network & Disks tab.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct NetworkSnapshot {
     pub name: String,
     pub download_rate: u64,
@@ -37,7 +38,7 @@ pub struct NetworkSnapshot {
 }
 
 /// A mounted partition displayed in the Network & Disks tab.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct DiskSnapshot {
     pub mount_point: String,
     pub file_system: String,
@@ -53,7 +54,7 @@ impl DiskSnapshot {
 }
 
 /// A thermal sensor row displayed in the Performance tab.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ThermalSnapshot {
     pub label: String,
     pub temperature: Option<f32>,
@@ -82,7 +83,7 @@ impl ThermalLevel {
 }
 
 /// Battery state labels shown in the UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BatteryState {
     Charging,
     Discharging,
@@ -117,7 +118,7 @@ impl BatteryState {
 }
 
 /// Battery metrics displayed in the Overview tab.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BatterySnapshot {
     pub charge_percent: f32,
     pub state: BatteryState,
@@ -126,7 +127,7 @@ pub struct BatterySnapshot {
 }
 
 /// A snapshot of the system metrics displayed by the dashboard.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SystemSnapshot {
     pub os_name: String,
     pub os_version: String,

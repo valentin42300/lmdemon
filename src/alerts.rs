@@ -3,6 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::Serialize;
+
 use crate::{config::AlertThresholds, services::ServiceUnit};
 
 /// A threshold must stay exceeded for this long before an alert fires, which
@@ -11,7 +13,7 @@ pub const CONFIRMATION_DELAY: Duration = Duration::from_secs(3);
 
 /// Identifies an alert type. The service variant carries the unit name so each
 /// failed service has its own cooldown.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum AlertKind {
     Cpu,
     Ram,
@@ -21,7 +23,7 @@ pub enum AlertKind {
 }
 
 /// A concrete alert, currently active or just triggered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Alert {
     pub kind: AlertKind,
     pub message: String,

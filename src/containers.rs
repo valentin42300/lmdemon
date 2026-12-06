@@ -1,12 +1,12 @@
 use std::process::Command;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Number of log lines shown in the container preview.
 pub const CONTAINER_LOG_LINES: usize = 25;
 
 /// Container runtime detected on the system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RuntimeKind {
     Docker,
     Podman,
@@ -31,7 +31,7 @@ impl RuntimeKind {
 }
 
 /// A container row displayed in the Containers tab.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ContainerInfo {
     /// Short 12-character ID shown in the UI and accepted by CLI commands.
     pub id: String,
@@ -59,7 +59,7 @@ impl ContainerInfo {
 }
 
 /// Aggregate counters displayed above the container table.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ContainerSummary {
     pub total: usize,
     pub running: usize,

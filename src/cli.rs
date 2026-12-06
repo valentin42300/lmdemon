@@ -19,6 +19,18 @@ pub struct Cli {
     /// Section ouverte au démarrage
     #[arg(long, value_enum, default_value = "overview")]
     pub tab: Tab,
+
+    /// Démarre le serveur HTTP/WebSocket pour l'application mobile compagnon
+    #[arg(long)]
+    pub serve: bool,
+
+    /// Port d'écoute du serveur local
+    #[arg(long, default_value_t = 8765)]
+    pub port: u16,
+
+    /// Lance uniquement le serveur, sans interface TUI
+    #[arg(long)]
+    pub headless: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -59,6 +71,18 @@ mod tests {
         let cli = Cli::try_parse_from(["lmdemon"]).expect("defaults should parse");
         assert_eq!(cli.refresh_ms, None);
         assert_eq!(cli.tab, Tab::Overview);
+        assert!(!cli.serve);
+        assert!(!cli.headless);
+        assert_eq!(cli.port, 8765);
+    }
+
+    #[test]
+    fn parses_server_options() {
+        let cli = Cli::try_parse_from(["lmdemon", "--serve", "--port", "9000", "--headless"])
+            .expect("server options should parse");
+        assert!(cli.serve);
+        assert!(cli.headless);
+        assert_eq!(cli.port, 9000);
     }
 
     #[test]

@@ -1,12 +1,12 @@
 use std::process::Command;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Number of journal lines shown in the Services preview.
 pub const JOURNAL_LINES: usize = 25;
 
 /// A `systemd` service unit as reported by `systemctl list-units`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServiceUnit {
     #[serde(default)]
     pub unit: String,
@@ -49,7 +49,7 @@ impl ServiceUnit {
 }
 
 /// Aggregate counters displayed above the service table.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ServiceSummary {
     pub total: usize,
     pub active: usize,
@@ -147,6 +147,30 @@ pub fn fetch_journal(unit: &str, lines: usize) -> Result<Vec<String>, String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_journal(&stdout))
+}
+
+/// Restarts a systemd unit on behalf of the companion app.
+pub fn restart_service(unit: &str) -> Result<String, String> {
+    if !is_safe_unit_name(unit) {
+        return Err("nom d'unité invalide".to_owned());
+    }
+
+    let output = Command::new("systemctl")
+        .args(["restart", unit])
+        .output()
+        .map_err(|error| format!("systemctl introuvable : {error}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        return Err(if stderr.is_empty() {
+            format!("systemctl restart a échoué (code {})", output.status)
+        } else {
+            format!("systemctl restart a échoué : {stderr}")
+        });
+    }
+
+    Ok(format!("Service {unit} redémarré"))
 }
 
 fn parse_journal(stdout: &str) -> Vec<String> {

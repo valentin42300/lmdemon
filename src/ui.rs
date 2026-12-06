@@ -38,6 +38,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_footer(frame, footer, app, theme);
     render_kill_popup(frame, app, theme);
     render_container_popup(frame, app, theme);
+    render_pairing_popup(frame, app, theme);
     render_help_popup(frame, app, theme);
 }
 
@@ -1559,9 +1560,18 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             theme.dim,
         ),
         info_line(theme, "Notifications", desktop_state, desktop_color),
+        info_line(
+            theme,
+            "Serveur local",
+            app.server_info()
+                .map(|info| info.url.as_str())
+                .unwrap_or("désactivé (--serve)"),
+            theme.accent,
+        ),
         Line::from("a : activer/désactiver les alertes (sauvegardé)"),
         Line::from("n : activer/désactiver les notifications (sauvegardé)"),
         Line::from("T : envoyer une notification de test"),
+        Line::from("P : afficher l'URL/QR code d'appairage mobile"),
         Line::from(""),
         heading(theme, "Apparence"),
         info_line(theme, "Thème actif", theme_name, theme.accent),
@@ -1840,6 +1850,67 @@ fn render_kill_popup(frame: &mut Frame, app: &App, theme: Theme) {
     );
 }
 
+fn render_pairing_popup(frame: &mut Frame, app: &App, theme: Theme) {
+    if !app.show_pairing() {
+        return;
+    }
+    let Some(info) = app.server_info() else {
+        return;
+    };
+
+    let qr_lines: Vec<Line<'static>> = info
+        .qr_ascii
+        .lines()
+        .map(|line| Line::from(line.to_owned()))
+        .collect();
+    let qr_width = info
+        .qr_ascii
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0) as u16;
+    let width = (qr_width.max(info.url.chars().count() as u16) + 6).min(100);
+    let height = (qr_lines.len() as u16 + 7).min(frame.area().height);
+    let area = centered_rect(frame.area(), width, height);
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .title(
+            Line::from(" Appairage mobile ")
+                .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        )
+        .border_style(Style::new().fg(theme.border_active))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let [text_area, qr_area] =
+        Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(inner);
+
+    let lines = vec![
+        Line::from(Span::styled(
+            "Scannez ce QR code avec l'application compagnon.",
+            Style::new().fg(theme.text),
+        )),
+        Line::from(Span::styled(
+            info.url.clone(),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "P / Échap : fermer",
+            Style::new().fg(theme.dim),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), text_area);
+
+    frame.render_widget(
+        Paragraph::new(qr_lines)
+            .centered()
+            .style(Style::new().fg(Color::Black).bg(Color::White)),
+        qr_area,
+    );
+}
+
 fn render_help_popup(frame: &mut Frame, app: &App, theme: Theme) {
     if !app.show_help() {
         return;
@@ -1851,6 +1922,7 @@ fn render_help_popup(frame: &mut Frame, app: &App, theme: Theme) {
         Line::from("Tab / ←/→ : focus tableau / menu"),
         Line::from("t : changer de thème"),
         Line::from("z : mode Zen"),
+        Line::from("P : appairer l'application mobile"),
         Line::from("souris : clic = onglet, molette = défiler"),
         Line::from("? : aide"),
         Line::from("q / Échap : quitter"),

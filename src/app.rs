@@ -7,12 +7,14 @@ use std::{
 
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use uuid::Uuid;
 
 use crate::{
     alerts::{Alert, AlertManager, BatteryReading},
     config::{AlertThresholds, AppConfig, ConfigStatus},
     containers::{ContainerInfo, ContainerSummary, RuntimeKind},
     ports::{SocketInfo, SocketSummary},
+    server::{ServerInfo, ServerLog},
     services::{ServiceSummary, ServiceUnit},
     system::{BatteryState, ProcessSnapshot, SystemSnapshot},
     theme::{Theme, ThemeKind},
@@ -248,6 +250,9 @@ pub struct App {
     alerts: AlertManager,
     pending_notifications: Vec<String>,
     last_alert_service_check: Instant,
+    server_token: Option<Uuid>,
+    server_info: Option<ServerInfo>,
+    show_pairing: bool,
     show_help: bool,
     zen_mode: bool,
     /// Sidebar geometry recorded by `ui` on every frame, for mouse hit-testing.
@@ -353,6 +358,9 @@ impl App {
             alert_thresholds,
             alerts: AlertManager::new(alert_thresholds),
             pending_notifications: Vec::new(),
+            server_token: None,
+            server_info: None,
+            show_pairing: false,
             show_help: false,
             zen_mode: false,
             sidebar_area: Cell::new(None),
@@ -515,6 +523,7 @@ impl App {
             theme: self.theme_kind,
             refresh_ms: self.refresh_interval_ms,
             alerts: self.alert_thresholds,
+            server_token: self.server_token,
         }
     }
 
@@ -576,6 +585,51 @@ impl App {
     /// Alerts currently above their threshold, shown in the header banner.
     pub fn active_alerts(&self) -> &[Alert] {
         self.alerts.active()
+    }
+
+    /// Persists the LAN token so the same pairing URL survives a restart.
+    pub fn set_server_token(&mut self, token: Uuid) {
+        self.server_token = Some(token);
+    }
+
+    pub fn set_server_info(&mut self, info: ServerInfo) {
+        self.push_log(LogLevel::Info, format!("Serveur local : {}", info.url));
+        self.server_info = Some(info);
+    }
+
+    pub fn server_info(&self) -> Option<&ServerInfo> {
+        self.server_info.as_ref()
+    }
+
+    pub const fn show_pairing(&self) -> bool {
+        self.show_pairing
+    }
+
+    pub fn record_server_log(&mut self, log: &ServerLog) {
+        let level = if log.error {
+            LogLevel::Error
+        } else {
+            LogLevel::Info
+        };
+        self.push_log(level, format!("[SERVEUR] {}", log.message));
+    }
+
+    pub fn record_server_error(&mut self, error: &str) {
+        self.push_log(
+            LogLevel::Error,
+            format!("Serveur local indisponible : {error}"),
+        );
+    }
+
+    fn toggle_pairing(&mut self) {
+        if self.server_info.is_none() {
+            self.push_log(
+                LogLevel::Warn,
+                "Serveur local désactivé : lancez lmdemon avec --serve",
+            );
+            return;
+        }
+        self.show_pairing = !self.show_pairing;
     }
 
     /// Desktop notifications queued by the alert engine, sent by `main`.
@@ -1588,6 +1642,13 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyCode) {
+        if self.show_pairing {
+            if matches!(key, KeyCode::Esc | KeyCode::Char('P') | KeyCode::Char('q')) {
+                self.show_pairing = false;
+            }
+            return;
+        }
+
         if self.show_help {
             self.handle_help_key(key);
             return;
@@ -1734,6 +1795,7 @@ impl App {
             KeyCode::Char('T') if self.section() == Section::Settings => {
                 self.test_desktop_notification();
             }
+            KeyCode::Char('P') => self.toggle_pairing(),
             KeyCode::Char('z') => self.toggle_zen(),
             KeyCode::Char('?') => self.toggle_help(),
             KeyCode::Char('t') => self.next_theme(),

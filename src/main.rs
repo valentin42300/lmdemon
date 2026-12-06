@@ -4,12 +4,16 @@ mod cli;
 mod config;
 mod containers;
 mod ports;
+mod server;
 mod services;
 mod system;
 mod theme;
 mod ui;
 
-use std::io;
+use std::{
+    io,
+    sync::mpsc::{self, TryRecvError},
+};
 
 use app::App;
 use clap::Parser;
@@ -18,10 +22,22 @@ use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, Key
 use crossterm::execute;
 use ratatui::DefaultTerminal;
 use system::SystemMonitor;
+use uuid::Uuid;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let (saved_config, config_status) = config::load();
+    let (mut saved_config, config_status) = config::load();
+
+    // Reuse the persisted token so the mobile pairing URL survives restarts.
+    let (token, token_generated) = match saved_config.server_token {
+        Some(token) => (token, false),
+        None => {
+            let token = Uuid::new_v4();
+            saved_config.server_token = Some(token);
+            (token, true)
+        }
+    };
+    let token_save = token_generated.then(|| config::save(&saved_config));
 
     let mut monitor = SystemMonitor::new()?;
     let initial_section = cli.tab.section();
@@ -34,6 +50,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         saved_config.alerts,
     );
     app.log_config_status(config_status);
+    app.set_server_token(token);
+    if let Some(result) = token_save {
+        match result {
+            Ok(path) => app.record_config_saved(&path),
+            Err(error) => app.record_config_error(&error),
+        }
+    }
+
+    let mut server_logs = None;
+    if cli.serve || cli.headless {
+        let (sender, receiver) = mpsc::channel();
+        match server::spawn(cli.port, token, saved_config.alerts, sender) {
+            Ok(info) => {
+                if cli.headless {
+                    server::print_pairing(&info);
+                }
+                app.set_server_info(info);
+                server_logs = Some(receiver);
+            }
+            Err(error) => {
+                app.record_server_error(&error);
+                if cli.headless {
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+
+    if cli.headless {
+        return match server_logs {
+            Some(receiver) => run_headless(receiver),
+            None => Err("le serveur n'a pas pu démarrer".into()),
+        };
+    }
 
     let mut terminal = ratatui::init();
 
@@ -51,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(error.into());
     }
 
-    let result = run(&mut terminal, &mut monitor, app);
+    let result = run(&mut terminal, &mut monitor, app, server_logs);
     // Désactive la capture souris avant de restaurer le terminal, même si
     // `run` a échoué.
     let _ = execute!(io::stdout(), DisableMouseCapture);
@@ -65,10 +115,28 @@ fn run(
     terminal: &mut DefaultTerminal,
     monitor: &mut SystemMonitor,
     mut app: App,
+    mut server_logs: Option<mpsc::Receiver<server::ServerLog>>,
 ) -> io::Result<()> {
     loop {
         if app.should_quit() {
             break;
+        }
+
+        if let Some(receiver) = server_logs.as_ref() {
+            let mut disconnected = false;
+            loop {
+                match receiver.try_recv() {
+                    Ok(log) => app.record_server_log(&log),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                server_logs = None;
+            }
         }
 
         if app.take_config_dirty() {
@@ -170,6 +238,21 @@ fn run(
                 }
                 _ => {}
             }
+        }
+    }
+
+    Ok(())
+}
+
+fn run_headless(
+    receiver: mpsc::Receiver<server::ServerLog>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Serveur lmdemon en mode headless — Ctrl+C pour arrêter.");
+    loop {
+        match receiver.recv() {
+            Ok(log) if log.error => eprintln!("[SERVEUR] {}", log.message),
+            Ok(log) => println!("[SERVEUR] {}", log.message),
+            Err(_) => break,
         }
     }
 

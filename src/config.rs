@@ -4,6 +4,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::app::{MAX_REFRESH_MS, MIN_REFRESH_MS};
 use crate::theme::ThemeKind;
@@ -66,6 +67,9 @@ pub struct AppConfig {
     pub refresh_ms: u64,
     #[serde(default)]
     pub alerts: AlertThresholds,
+    /// Bearer/WebSocket token used by the optional LAN server.
+    #[serde(default)]
+    pub server_token: Option<Uuid>,
 }
 
 impl Default for AppConfig {
@@ -74,6 +78,7 @@ impl Default for AppConfig {
             theme: ThemeKind::Default,
             refresh_ms: DEFAULT_REFRESH_MS,
             alerts: AlertThresholds::default(),
+            server_token: None,
         }
     }
 }
@@ -206,6 +211,7 @@ mod tests {
                 cooldown_secs: 60,
                 ..AlertThresholds::default()
             },
+            server_token: None,
         };
 
         let contents = to_toml(&config).expect("config should serialize");
