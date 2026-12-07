@@ -1,6 +1,9 @@
 use clap::{Parser, ValueEnum};
 
-use crate::app::{MAX_REFRESH_MS, MIN_REFRESH_MS, Section};
+use crate::{
+    app::Section,
+    config::{MAX_REFRESH_MS, MIN_REFRESH_MS},
+};
 
 #[derive(Debug, Clone, Parser)]
 #[command(

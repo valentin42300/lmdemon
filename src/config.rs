@@ -6,11 +6,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::app::{MAX_REFRESH_MS, MIN_REFRESH_MS};
 use crate::theme::ThemeKind;
 
 pub const APP_DIR: &str = env!("CARGO_PKG_NAME");
 pub const CONFIG_FILE: &str = "config.toml";
+pub const MIN_REFRESH_MS: u64 = 250;
+pub const MAX_REFRESH_MS: u64 = 5_000;
 const DEFAULT_REFRESH_MS: u64 = 1_000;
 
 /// A user-declared shortcut exposed by the mobile Control Deck.

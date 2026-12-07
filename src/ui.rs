@@ -13,9 +13,10 @@ use ratatui::{
 };
 
 use crate::app::{
-    App, ContainerActionKind, ContainersFocus, HISTORY_LEN, LogEntry, LogLevel, MAX_REFRESH_MS,
-    MIN_REFRESH_MS, PortsFocus, ProcessFocus, ProcessSort, Section, ServicesFocus,
+    App, ContainerActionKind, ContainersFocus, HISTORY_LEN, LogEntry, LogLevel, PortsFocus,
+    ProcessFocus, ProcessSort, Section, ServicesFocus,
 };
+use crate::config::{MAX_REFRESH_MS, MIN_REFRESH_MS};
 use crate::ports::{AddressScope, SocketInfo};
 use crate::services::ServiceUnit;
 use crate::system::{

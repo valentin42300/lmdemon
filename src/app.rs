@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use crate::{
     alerts::{Alert, AlertManager, BatteryReading},
-    config::{AlertThresholds, AppConfig, ConfigStatus, DeckShortcut},
+    config::{
+        AlertThresholds, AppConfig, ConfigStatus, DeckShortcut, MAX_REFRESH_MS, MIN_REFRESH_MS,
+    },
     containers::{ContainerInfo, ContainerSummary, RuntimeKind},
     ports::{SocketInfo, SocketSummary},
     server::{ServerInfo, ServerLog},
@@ -20,8 +22,6 @@ use crate::{
     theme::{Theme, ThemeKind},
 };
 
-pub const MIN_REFRESH_MS: u64 = 250;
-pub const MAX_REFRESH_MS: u64 = 5_000;
 pub const REFRESH_STEP_MS: u64 = 250;
 pub const LOG_SCROLL_PAGE: usize = 10;
 pub const MOUSE_SCROLL_STEP: usize = 3;
