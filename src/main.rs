@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     app.log_config_status(config_status);
     app.set_server_token(token);
+    app.set_server_port(cli.port);
     app.set_deck_shortcuts(saved_config.deck_shortcuts.clone());
     if let Some(result) = token_save {
         match result {
@@ -200,6 +201,26 @@ fn run(
                 app.record_container_action_result(&action, result);
             }
             app.request_containers_refresh();
+        }
+
+        // On-demand LAN server for the `P` pairing pop-up: start it on
+        // first use even when lmdemon was launched without `--serve`.
+        if app.take_server_start_request() && app.server_info().is_none() {
+            let port = app.server_port();
+            match app.server_token_value() {
+                Some(token) => {
+                    let config = app.config();
+                    let (sender, receiver) = mpsc::channel();
+                    match server::spawn(port, token, &config, sender) {
+                        Ok(info) => {
+                            app.set_server_info(info);
+                            server_logs = Some(receiver);
+                        }
+                        Err(error) => app.record_server_error(&error),
+                    }
+                }
+                None => app.record_server_error("jeton serveur manquant"),
+            }
         }
 
         if app.alert_services_check_due() {

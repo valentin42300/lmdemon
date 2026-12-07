@@ -1,6 +1,6 @@
 use std::{
     net::IpAddr,
-    process::Command,
+    process::{Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -137,10 +137,15 @@ fn websocket_url(ip: Option<IpAddr>, port: u16, token: Uuid) -> String {
 }
 
 /// Renders a compact half-block QR code that fits in a TUI pop-up.
+///
+/// Uses `EcLevel::L` so a typical `ws://<IPv4>:<port>/ws?token=<uuid>` URL
+/// stays on QR version 4 (33x33) and the pop-up fits on a standard 80x24
+/// terminal once rendered with two rows per text line.
 fn qr_ascii(data: &str) -> String {
     const QUIET_ZONE: usize = 2;
 
-    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L)
+    else {
         return String::new();
     };
     let width = code.width();
@@ -459,6 +464,10 @@ fn run_shortcut(shortcuts: &[DeckShortcut], id: &str) -> Result<String, String> 
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(&shortcut.command)
+        // Never let a shortcut draw over the TUI or steal its keyboard input.
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("lancement de {} impossible : {error}", shortcut.label))?;
 
@@ -777,6 +786,23 @@ mod tests {
         let token = Uuid::new_v4();
         let url = websocket_url(Some(IpAddr::from([192, 168, 1, 42])), 8765, token);
         assert_eq!(url, format!("ws://192.168.1.42:8765/ws?token={token}"));
+    }
+
+    #[test]
+    fn pairing_qr_fits_a_standard_80x24_terminal() {
+        let token = Uuid::new_v4();
+        let url = websocket_url(Some(IpAddr::from([192, 168, 1, 42])), 8765, token);
+        let qr = qr_ascii(&url);
+        let lines: Vec<&str> = qr.lines().collect();
+        let width = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        let popup_width = width.max(url.chars().count()) + 6;
+        let popup_height = lines.len() + 5;
+        assert!(popup_width <= 80, "pop-up trop large : {popup_width}");
+        assert!(popup_height <= 24, "pop-up trop haute : {popup_height}");
     }
 
     #[test]

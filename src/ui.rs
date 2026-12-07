@@ -38,8 +38,8 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_footer(frame, footer, app, theme);
     render_kill_popup(frame, app, theme);
     render_container_popup(frame, app, theme);
-    render_pairing_popup(frame, app, theme);
     render_help_popup(frame, app, theme);
+    render_pairing_popup(frame, app, theme);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
@@ -285,11 +285,13 @@ fn render_hardware(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                 battery.power_watts
             );
 
+            let color = battery_color(theme, ratio);
             let gauge = Gauge::default()
-                .gauge_style(Style::new().fg(battery_color(theme, ratio)))
+                .gauge_style(Style::new().fg(color))
                 .ratio(ratio)
                 .label(label);
             frame.render_widget(gauge, battery_area);
+            contrast_gauge_label(frame, battery_area, theme, color);
         }
         None => frame.render_widget(
             Paragraph::new("Alimentation secteur / Aucune batterie détectée")
@@ -1563,9 +1565,11 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         info_line(
             theme,
             "Serveur local",
-            app.server_info()
-                .map(|info| info.url.as_str())
-                .unwrap_or("désactivé (--serve)"),
+            &match (app.server_info(), app.server_error()) {
+                (Some(info), _) => info.url.clone(),
+                (None, Some(error)) => format!("échec : {error}"),
+                (None, None) => "désactivé (P ou --serve)".to_owned(),
+            },
             theme.accent,
         ),
         Line::from("a : activer/désactiver les alertes (sauvegardé)"),
@@ -1734,17 +1738,36 @@ fn render_gauge(
     label: String,
     color: Color,
 ) {
+    let block = Block::bordered()
+        .title(Line::from(format!(" {title} ")).style(Style::new().fg(theme.dim)))
+        .border_style(Style::new().fg(theme.border_inactive));
+    let inner = block.inner(area);
     let gauge = Gauge::default()
-        .block(
-            Block::bordered()
-                .title(Line::from(format!(" {title} ")).style(Style::new().fg(theme.dim)))
-                .border_style(Style::new().fg(theme.border_inactive)),
-        )
+        .block(block)
         .gauge_style(Style::new().fg(color))
         .ratio(ratio)
         .label(label);
 
     frame.render_widget(gauge, area);
+    contrast_gauge_label(frame, inner, theme, color);
+}
+
+/// `Gauge` paints its label in the bar colour: restyle it so the text stays
+/// distinct, both on the filled part and beside it.
+fn contrast_gauge_label(frame: &mut Frame, area: Rect, theme: Theme, bar: Color) {
+    if area.is_empty() {
+        return;
+    }
+    let row = area.top() + area.height / 2;
+    let buffer = frame.buffer_mut();
+    for column in area.left()..area.right() {
+        let cell = &mut buffer[(column, row)];
+        if cell.bg == bar {
+            cell.set_fg(Color::Black);
+        } else if cell.symbol() != "█" {
+            cell.set_fg(theme.text);
+        }
+    }
 }
 
 fn gauge_color(theme: Theme, ratio: f64) -> Color {
@@ -1855,6 +1878,39 @@ fn render_pairing_popup(frame: &mut Frame, app: &App, theme: Theme) {
         return;
     }
     let Some(info) = app.server_info() else {
+        let (status, status_color, hint, close) = match app.server_error() {
+            Some(error) => (
+                format!("Échec du démarrage : {error}"),
+                theme.critical,
+                "Si le port est occupé, relancez avec --port <PORT>.",
+                "P / Échap : fermer, puis P pour réessayer",
+            ),
+            None => (
+                "Démarrage du serveur local…".to_owned(),
+                theme.text,
+                "",
+                "P / Échap : fermer",
+            ),
+        };
+        let lines = vec![
+            Line::from(Span::styled(status, Style::new().fg(status_color))),
+            Line::from(Span::styled(hint, Style::new().fg(theme.dim))),
+            Line::from(Span::styled(close, Style::new().fg(theme.dim))),
+        ];
+        let block = Block::bordered()
+            .title(
+                Line::from(" Appairage mobile ")
+                    .style(Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            )
+            .border_style(Style::new().fg(theme.border_active))
+            .padding(Padding::horizontal(1));
+        // Hauteur suffisante pour un message d'erreur replié sur plusieurs lignes.
+        let area = centered_rect(frame.area(), 60, 10);
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+            area,
+        );
         return;
     };
 
@@ -1870,7 +1926,9 @@ fn render_pairing_popup(frame: &mut Frame, app: &App, theme: Theme) {
         .max()
         .unwrap_or(0) as u16;
     let width = (qr_width.max(info.url.chars().count() as u16) + 6).min(100);
-    let height = (qr_lines.len() as u16 + 7).min(frame.area().height);
+    // 3 lignes de texte + 2 bordures : dimension exacte pour ne pas
+    // tronquer le QR sur un terminal standard 80x24.
+    let height = (qr_lines.len() as u16 + 5).min(frame.area().height);
     let area = centered_rect(frame.area(), width, height);
     frame.render_widget(Clear, area);
 
@@ -1896,10 +1954,13 @@ fn render_pairing_popup(frame: &mut Frame, app: &App, theme: Theme) {
             info.url.clone(),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         )),
-        Line::from(Span::styled(
-            "P / Échap : fermer",
-            Style::new().fg(theme.dim),
-        )),
+        Line::from(vec![
+            Span::styled("P / Échap : fermer. ", Style::new().fg(theme.dim)),
+            Span::styled(
+                "Serveur actif jusqu'à la sortie.",
+                Style::new().fg(theme.warning),
+            ),
+        ]),
     ];
     frame.render_widget(Paragraph::new(lines), text_area);
 
@@ -2361,6 +2422,46 @@ mod tests {
         assert!(text.contains("-60s"));
         assert!(text.contains("Ko/s"));
         assert!(text.contains("59.0 Ko/s"));
+    }
+
+    #[test]
+    fn pairing_popup_shows_the_server_start_error() {
+        let mut app = App::new(1000, Section::Overview, test_snapshot());
+        app.handle_key(KeyCode::Char('P'));
+        app.record_server_error("port occupé");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains("Échec du démarrage : port occupé"));
+        assert!(!text.contains("Démarrage du serveur local…"));
+        assert!(text.contains("P pour réessayer"));
+    }
+
+    #[test]
+    fn gauge_label_never_uses_the_bar_colour() {
+        let theme = ThemeKind::Default.theme();
+        let mut terminal = Terminal::new(TestBackend::new(22, 3)).unwrap();
+        terminal
+            .draw(|frame| {
+                let label = "ABCDEFGH".to_owned();
+                render_gauge(frame, frame.area(), theme, "CPU", 0.5, label, theme.ok);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let letters: Vec<_> = buffer
+            .content()
+            .iter()
+            .skip(22)
+            .take(22)
+            .filter(|cell| "ABCDEFGH".contains(cell.symbol()))
+            .collect();
+        assert_eq!(letters.len(), 8);
+        assert!(letters.iter().all(|cell| cell.fg != theme.ok));
+        assert!(letters.iter().any(|cell| cell.fg == Color::Black));
+        assert!(letters.iter().any(|cell| cell.fg == theme.text));
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {

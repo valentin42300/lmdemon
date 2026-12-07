@@ -253,6 +253,9 @@ pub struct App {
     server_token: Option<Uuid>,
     deck_shortcuts: Vec<DeckShortcut>,
     server_info: Option<ServerInfo>,
+    server_port: u16,
+    server_start_requested: bool,
+    server_error: Option<String>,
     show_pairing: bool,
     show_help: bool,
     zen_mode: bool,
@@ -362,6 +365,9 @@ impl App {
             server_token: None,
             deck_shortcuts: Vec::new(),
             server_info: None,
+            server_port: 8765,
+            server_start_requested: false,
+            server_error: None,
             show_pairing: false,
             show_help: false,
             zen_mode: false,
@@ -595,6 +601,28 @@ impl App {
         self.server_token = Some(token);
     }
 
+    pub const fn server_token_value(&self) -> Option<Uuid> {
+        self.server_token
+    }
+
+    pub const fn server_port(&self) -> u16 {
+        self.server_port
+    }
+
+    pub fn set_server_port(&mut self, port: u16) {
+        self.server_port = port;
+    }
+
+    /// Asks the event loop to start the LAN server on the next iteration.
+    pub fn request_server_start(&mut self) {
+        self.server_start_requested = true;
+        self.server_error = None;
+    }
+
+    pub fn take_server_start_request(&mut self) -> bool {
+        std::mem::take(&mut self.server_start_requested)
+    }
+
     /// Keeps the Control Deck shortcuts across configuration saves.
     pub fn set_deck_shortcuts(&mut self, shortcuts: Vec<DeckShortcut>) {
         self.deck_shortcuts = shortcuts;
@@ -603,10 +631,16 @@ impl App {
     pub fn set_server_info(&mut self, info: ServerInfo) {
         self.push_log(LogLevel::Info, format!("Serveur local : {}", info.url));
         self.server_info = Some(info);
+        self.server_error = None;
     }
 
     pub fn server_info(&self) -> Option<&ServerInfo> {
         self.server_info.as_ref()
+    }
+
+    /// Last server start failure, shown in the pairing pop-up.
+    pub fn server_error(&self) -> Option<&str> {
+        self.server_error.as_deref()
     }
 
     pub const fn show_pairing(&self) -> bool {
@@ -623,6 +657,7 @@ impl App {
     }
 
     pub fn record_server_error(&mut self, error: &str) {
+        self.server_error = Some(error.to_owned());
         self.push_log(
             LogLevel::Error,
             format!("Serveur local indisponible : {error}"),
@@ -630,14 +665,17 @@ impl App {
     }
 
     fn toggle_pairing(&mut self) {
-        if self.server_info.is_none() {
-            self.push_log(
-                LogLevel::Warn,
-                "Serveur local désactivé : lancez lmdemon avec --serve",
-            );
+        if self.show_pairing {
+            self.show_pairing = false;
             return;
         }
-        self.show_pairing = !self.show_pairing;
+        if self.server_info.is_none() {
+            self.request_server_start();
+            self.show_pairing = true;
+            self.push_log(LogLevel::Info, "Démarrage du serveur local…");
+            return;
+        }
+        self.show_pairing = true;
     }
 
     /// Desktop notifications queued by the alert engine, sent by `main`.
@@ -1557,7 +1595,7 @@ impl App {
 
     /// Routes a crossterm mouse event to selection or scrolling.
     pub fn handle_mouse(&mut self, event: MouseEvent) {
-        if self.show_help {
+        if self.show_help || self.show_pairing {
             return;
         }
 
@@ -2214,6 +2252,67 @@ mod tests {
         let mut app = test_app(Section::Overview);
         app.handle_key(KeyCode::Esc);
         assert!(app.should_quit());
+    }
+
+    #[test]
+    fn p_toggles_pairing_popup_and_escape_closes_it() {
+        let mut app = test_app(Section::Overview);
+        assert!(!app.show_pairing());
+
+        // Sans serveur : le premier appui ouvre la pop-up et demande le démarrage.
+        app.handle_key(KeyCode::Char('P'));
+        assert!(app.show_pairing());
+        assert!(app.take_server_start_request());
+
+        // Simulation du serveur démarré par `main`.
+        let token = Uuid::new_v4();
+        app.set_server_info(ServerInfo {
+            url: format!("ws://127.0.0.1:8765/ws?token={token}"),
+            token,
+            qr_ascii: "██\n██".to_owned(),
+        });
+
+        // `P` referme, `P` rouvre sans redemander le serveur.
+        app.handle_key(KeyCode::Char('P'));
+        assert!(!app.show_pairing());
+        app.handle_key(KeyCode::Char('P'));
+        assert!(app.show_pairing());
+        assert!(!app.take_server_start_request());
+
+        // `Échap` referme.
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.show_pairing());
+    }
+
+    #[test]
+    fn failed_server_start_is_kept_until_the_next_attempt() {
+        let mut app = test_app(Section::Overview);
+        app.handle_key(KeyCode::Char('P'));
+        assert!(app.take_server_start_request());
+
+        app.record_server_error("port occupé");
+        assert_eq!(app.server_error(), Some("port occupé"));
+
+        // `P` referme, puis `P` relance un essai sans l'ancienne erreur.
+        app.handle_key(KeyCode::Char('P'));
+        app.handle_key(KeyCode::Char('P'));
+        assert!(app.take_server_start_request());
+        assert_eq!(app.server_error(), None);
+    }
+
+    #[test]
+    fn mouse_is_ignored_behind_the_pairing_popup() {
+        let mut app = test_app(Section::Overview);
+        app.sidebar_area.set(Some(Rect::new(0, 0, 20, 12)));
+        app.handle_key(KeyCode::Char('P'));
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.section(), Section::Overview);
     }
 
     #[test]
